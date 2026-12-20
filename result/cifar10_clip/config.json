@@ -1,0 +1,53 @@
+{
+  "args": {
+    "datasets": [
+      "CIFAR10"
+    ],
+    "backbones": [
+      "clip"
+    ],
+    "models": [
+      "bls",
+      "attnbls"
+    ],
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "feature_times": 10,
+    "enhance_times": 10,
+    "feature_size": 128,
+    "enhance_size": null,
+    "mapping_func": "tanh",
+    "enhance_func": "tanh",
+    "reg": 0.01,
+    "sparse": false,
+    "attention_stages": "both",
+    "attention_query": "fisher",
+    "attention_scale": 0.2,
+    "attention_prior": 0.5,
+    "attention_temperature": 1.0,
+    "data_root": null,
+    "no_download": false,
+    "max_train_samples": null,
+    "max_test_samples": null,
+    "synthetic_train": 1500,
+    "synthetic_test": 500,
+    "synthetic_features": 64,
+    "synthetic_classes": 10,
+    "synthetic_informative": 20,
+    "synthetic_redundant": 10,
+    "synthetic_clusters": 1,
+    "synthetic_sep": 1.0,
+    "backbone_batch_size": 64,
+    "device": "cuda",
+    "backbone_kwargs": "{}",
+    "feature_cache_dir": "/home/kemove/Experiment/BLS/result/feature_cache",
+    "output_dir": "/home/kemove/Experiment/BLS/result/cifar10_clip",
+    "fail_fast": false
+  },
+  "failures": []
+}

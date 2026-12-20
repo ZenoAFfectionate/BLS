@@ -4,9 +4,9 @@ import os
 import tempfile
 import pytest
 import numpy as np
-from models.bls import BLS
-from models.arbn import ARBN
-from loader.model_loader import load_model, store_model
+from src.model.bls import BLS
+from src.model.arbn import ARBN
+from src.utils.serialization import load_model, store_model
 
 
 @pytest.fixture

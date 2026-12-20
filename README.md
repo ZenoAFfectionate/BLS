@@ -6,7 +6,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-blue?logo=python)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-98%20passed-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-174%20passed-brightgreen)]()
 [![NumPy](https://img.shields.io/badge/Built_with-NumPy-013243?logo=numpy)](https://numpy.org)
 
 </div>
@@ -19,6 +19,8 @@
 - 🧩 **Flat architecture** — Wide hidden representation via random feature mappings + orthogonalized enhancement nodes.
 - ⚖️ **ARBN for long-tail** — Class-aware sample weights injected directly into the normal equations, counteracting head-class dominance.
 - ⚡ **Incremental expandability** — Add enhancement nodes on-the-fly without full retraining.
+- 🧭 **TRBLS transductive refinement** — Optional test-batch class calibration and k-NN graph label propagation on top of the closed-form readout.
+- 🔍 **Baseline models** — Iteratively trained FFN and closed-form ELM baselines are implemented in the same estimator API for fair comparison.
 - 🎯 **Pure NumPy** — Zero deep-learning framework dependency for the core model (PyTorch only for data loading).
 
 ---
@@ -48,6 +50,101 @@ $$\mathbf{W}^* = (\mathbf{A}^{\top} \mathbf{A} + \lambda \mathbf{I})^{-1} \mathb
 
 > **One Cholesky solve. Done.** 🎉
 
+> **Defaults**: both node stages use the smooth non-linear `gelu` activation.
+> CLI / `compare.py` default to `feature_size=1024`, `reg=10` (20,480 total
+> nodes); the estimator default `feature_size="auto"` still resolves to
+> `input_dim` for small/custom data. `linear`/`gelu` and `linear`/`tanh`
+> were measured on cached CLIP features and underfit (94.99-95.25%), so
+> `gelu`/`gelu` is kept. On raw cached CLIP features the default config is
+> statistically on par with an iteratively trained FFN (≈95.4-95.5% vs 95.7%
+> for FFN; McNemar p > 0.1).
+
+### Optional feature-pipeline extensions
+
+The estimator stays backward compatible (`input_preprocess="none"`,
+`supervised_features=0` gives the exact original BLS). Two optional hooks were
+added to address the accuracy ceiling of purely random shallow features:
+
+1. **Input centering / L2 normalization** (`input_preprocess`):
+   `"none"`, `"center"`, or `"center_l2"`. Statistics are fit on the training
+   split and reused for `transform` / `add_enhancement_nodes`.
+2. **Label-aware hidden feature branch** (`supervised_features=H`): a frozen
+   one-hidden-layer ReLU MLP (`H` units, trained with softmax cross-entropy
+   and Adam for `supervised_epochs` epochs) produces supervised hidden
+   activations, which are prepended to `A` before the closed-form ridge
+   solve. Its input transform is controlled independently by
+   `supervised_preprocess` (default `"center_l2"`).
+
+On the cached CIFAR-10 CLIP features (50k train / 10k test, seed 0,
+`feature_size=512`, 10 mapping + 10 enhancement groups, `reg=0.01`):
+
+| Configuration | Test Acc |
+|:---|---:|
+| Plain BLS | 95.50% |
+| BLS + `input_preprocess="center_l2"` | 95.68% |
+| BLS + label-aware MLP hidden (H=1024) | 95.88% |
+| BLS + label-aware MLP hidden (H=2048) | **95.94%** |
+
+The supervised branch is the largest single gain; width beyond ~2048 yields
+little further improvement (H=2048 alone reaches 95.42%, and its features are
+strongly complementary to the random nodes). The default estimator keeps the
+branch off because it adds an iterative MLP training stage (~2 min for 50k ×
+512 inputs, H=2048, 45 epochs on CPU) on top of the closed-form solve.
+
+### Learnable node weights (`node_mode="learn"`)
+
+By default the mapping/enhancement projection weights `(W, b)` are random and
+frozen.  `node_mode` is the canonical switch:
+
+- `node_mode="fix"` (default): original random-fixed BLS.
+- `node_mode="learn"`: the same randomly initialized nodes are fine-tuned by
+  mini-batch Adam on a softmax cross-entropy objective through a temporary
+  linear head (the head is discarded afterwards).  The learned weights are
+  written back into the node generators, enhancement whitening/attention
+  calibration is refreshed, and the final readout is again the standard
+  closed-form ridge solve.
+
+`learnable_nodes` is kept as a legacy alias (`True`/`"learn"` enables
+learning); the effective mode is `learn` if either switch requests it.  The
+estimator remains deterministic for a given `random_state`, and
+`add_enhancement_nodes` keeps working (existing groups keep their learned
+weights, appended groups are random).
+
+The learning pipeline now lives in `BLS` behind reusable hooks:
+
+- `_maybe_learn_node_weights(X_in, Y, mapping_nodes, enhance_nodes)`:
+  orchestrates the optional learning stage; variants that override `fit` call
+  this once after generating their initial nodes.
+- `_node_learning_input(X_in)`: mapping-stage input transform during learning
+  and refresh (identity for BLS; AttnBLS applies mapping attention).
+- `_node_learning_enhance_forward(a1)` /
+  `_node_learning_enhance_backward(grad, cache)`: optional differentiable
+  transform between mapping and enhancement projections (identity for BLS;
+  AttnBLS implements exact attention forward/backward).
+- `_enhancement_input_for_learning(mapping_nodes)` and
+  `_refresh_variant_node_state_after_learning(X_in, mapping_nodes, Y)`:
+  variant input/state refresh once learned weights are written back.
+
+`TRBLS` inherits the pipeline directly; `AttnBLS` overrides the attention
+hooks so learned node weights and attention calibration stay consistent.  New
+BLS subclasses only need to forward `node_mode`, `learnable_nodes` and
+`node_learning_*` in `__init__` and use these hooks if their node pipeline
+differs from the plain two-layer path.
+
+On the cached CIFAR-10 CLIP features (full 50k/10k, seed 0) with a small
+node budget (`feature_size=256`, `feature_times=2`, `enhance_times=2`,
+`reg=0.01`, gelu):
+
+| Configuration | Test Acc |
+|:---|---:|
+| Random-fixed BLS | 94.28% |
+| `node_mode="learn"`, 15 epochs (BLS ridge readout) | **95.21%** |
+
+This is a single-seed mechanism check; it requires iterative training (about
+40 s for the configuration above on CPU) and supports activations
+`linear/relu/gelu/tanh/sigmoid/leaky_relu/softplus/elu/swish`.  Default
+`node_mode="fix"` keeps the original random-fixed behavior unchanged.
+
 ---
 
 ### ARBN — Tackling Class Imbalance
@@ -69,6 +166,27 @@ $$\mathbf{W}^* = (\mathbf{A}^{\top} \mathbf{W}_d \mathbf{A} + \lambda \mathbf{I}
 where $\mathbf{W}_d = \mathrm{diag}(w_{y_1}, \dots, w_{y_N})$ avoids the $O(N \cdot L^2)$ cost of explicitly weighting the design matrix.
 
 > **Key insight**: Unlike resampling methods, ARBN modifies the **optimization objective itself** — no variance injection, no residual bias. 🔬
+
+---
+
+### TRBLS — Transductive Refined BLS
+
+`src/model/trbls.py` keeps the exact BLS closed-form fit and adds a test-time transductive stage over the query batch:
+
+1. **Class-balanced calibration** — temperature-scaled readout scores are projected onto the target class proportions by Sinkhorn (entropic optimal transport). The default uniform prior suits the balanced test protocol of this repo; pass `transductive_class_prior` for a custom distribution.
+2. **Graph label propagation** — cosine k-NN edges are built over the query features; each round aggregates neighbours' log-assignments with a similarity bandwidth kernel and adds a damped log-softmax graph term before re-calibrating.
+
+The refinement is batch-dependent (`decision_function`/`predict` apply it to the whole passed query set). Single-sample or fewer-than-classes batches automatically skip the uniform quota, and setting both `transductive_rounds=0` and `transductive_sinkhorn_steps=0` reproduces BLS exactly.
+
+---
+
+### FFN — Iteratively Trained Baseline
+
+`src/model/ffn.py` implements a multi-layer perceptron trained with mini-batch AdamW, cosine learning-rate decay, dropout, input standardization and decoupled weight decay. It is a NumPy/SciPy back-propagation baseline (not a closed-form fit). Setting `hidden_dims=()` trains an iteratively optimized linear probe.
+
+### ELM — Closed-Form Random-Feature Baseline
+
+`src/model/elm.py` implements an Extreme Learning Machine: random fixed input weights and biases, optionally QR-orthogonalized hidden columns, and a closed-form ridge readout. It supports class-frequency weighting via `cls_num_list` / `class_weight_beta` for long-tail comparison.
 
 ---
 
@@ -98,6 +216,20 @@ python main.py --dataset CIFAR100 --model arbn --imbalance_factor 100 \
 # 🧪 Incremental learning (add enhancement nodes after training)
 python main.py --dataset MNIST --model bls --enhance_epoch 3 --enhance_nodes 20
 
+# 🔬 FFN baseline (iterative AdamW training; hidden_dims=none gives a linear probe)
+python main.py --dataset CIFAR10 --model ffn --ffn_hidden_dims 256,256 --ffn_epochs 60
+
+# 🔬 ELM baseline (closed-form ridge readout)
+python main.py --dataset CIFAR10 --model elm --elm_hidden 1024 --reg 0.01
+
+# 🧭 TRBLS (transductive refinement at evaluation time)
+python scripts/compare.py --backbones clip --models bls trbls --seeds 0 \
+    --transductive_rounds 1 --transductive_damping 0.05
+
+# ⚖️ Compare BLS / TRBLS / AttnBLS / ARBN / FFN / ELM on shared features
+python scripts/compare.py --datasets synthetic --backbones none \
+    --models bls trbls attnbls arbn ffn elm --seeds 0
+
 # 📦 Run all 40 experiment configurations
 bash scripts/run_all_experiments.sh
 ```
@@ -105,14 +237,14 @@ bash scripts/run_all_experiments.sh
 ### Running Tests
 
 ```bash
-# Run all 98 tests
+# Run all 174 tests
 python -m pytest tests/ -v
 
 # Run a specific test module
 python -m pytest tests/test_bls.py -v
 
 # Run with coverage report
-python -m pytest tests/ -v --cov=models --cov-report=term-missing
+python -m pytest tests/ -v --cov=src --cov-report=term-missing
 ```
 
 ### 🌐 Interactive Web Visualization
@@ -181,34 +313,82 @@ web/
 └── index.html    # 单文件应用：HTML + CSS + JS 内联，仅外部依赖 Chart.js (CDN)
 ```
 
-如需二次开发（如接入真实模型、替换模拟数据为后端推理结果），只需修改 `web/index.html` 中的 `generateMockInference()` 与各个 `stage*()` 渲染函数即可，无需改动 `models/` 下的算法代码。
+如需二次开发（如接入真实模型、替换模拟数据为后端推理结果），只需修改 `web/index.html` 中的 `generateMockInference()` 与各个 `stage*()` 渲染函数即可，无需改动 `src/model/` 下的算法代码。
 
 ### Python API
 
 ```python
-from models import BLS, ARBN
+from src.model import AttnBLS, ARBN, BLS, ELM, FFN, TRBLS
 
 # BLS
 model = BLS(
     feature_times=10,        # number of feature node groups
     enhance_times=10,        # number of enhancement node groups
-    feature_size=256,        # width per group ("auto" = input_dim)
+    feature_size=1024,       # width per group ("auto" = input_dim)
+    mapping_function="gelu", # feature-node activation
+    enhance_function="gelu", # enhancement-node activation
     n_classes=10,
-    reg=0.005,               # L2 regularization λ
+    reg=10.0,                # L2 regularization λ
 )
 model.fit(X_train, y_train)
 preds = model.predict(X_test)
 proba = model.predict_proba(X_test)
 
+# BLS + optional input preprocessing and label-aware feature branch
+model = BLS(
+    feature_times=10, enhance_times=10, feature_size=512,
+    mapping_function="gelu", enhance_function="gelu",
+    n_classes=10, reg=0.01,
+    input_preprocess="none",        # "none" | "center" | "center_l2"
+    supervised_features=2048,       # 0 disables the label-aware branch
+    supervised_epochs=45,
+    supervised_batch_size=512,
+    supervised_learning_rate=1e-3,
+    supervised_weight_decay=1e-5,
+    supervised_preprocess="center_l2",
+)
+model.fit(X_train, y_train)
+
+# TRBLS (same constructor + transductive refinement options)
+trbls = TRBLS(
+    feature_times=10, enhance_times=10, feature_size=1024,
+    n_classes=10, reg=10.0,
+    transductive_rounds=1,        # 0 = Sinkhorn calibration only
+    transductive_neighbors=20,
+    transductive_bandwidth=0.08,
+    transductive_temperature=0.4,
+    transductive_damping=0.05,
+    transductive_sinkhorn_steps=100,  # 0 disables class-balance quota
+)
+trbls.fit(X_train, y_train)
+preds = trbls.predict(X_test)      # pass full query batch for transduction
+
 # ARBN
 model = ARBN(
     feature_times=10, enhance_times=10,
-    feature_size=256, n_classes=10,
-    reg=0.005,
+    feature_size=1024, n_classes=10,
+    reg=10.0,
     cls_num_list=[5000, 1000, 200, 50, 10],  # per-class counts
     class_weight_beta=0.5,                     # re-weighting exponent
 )
 model.fit(X_imbalanced_train, y_imbalanced_train)
+
+# FFN baseline (iterative back-propagation)
+ffn = FFN(
+    hidden_dims=(256, 256), n_classes=10,
+    epochs=60, batch_size=256, learning_rate=1e-3,
+    weight_decay=1e-4, dropout=0.0,
+)
+ffn.fit(X_train, y_train)
+
+# ELM baseline (closed-form ridge readout)
+elm = ELM(
+    n_hidden=1024, n_classes=10,
+    activation="relu", reg=0.01,
+    cls_num_list=[5000, 1000, 200, 50, 10],
+    class_weight_beta=0.5,
+)
+elm.fit(X_imbalanced_train, y_imbalanced_train)
 ```
 
 ---
@@ -218,17 +398,43 @@ model.fit(X_imbalanced_train, y_imbalanced_train)
 | Argument | Description | Default |
 |:---|:---|---:|
 | `--dataset` | `MNIST` \| `FashionMNIST` \| `CIFAR10` \| `CIFAR100` | `MNIST` |
-| `--model` | `bls` \| `arbn` | `bls` |
+| `--model` | `bls` \| `trbls` \| `arbn` \| `attnbls` \| `ffn` \| `elm` | `bls` |
 | `--data_root` | Dataset storage directory | `./data` |
 | `--imbalance_factor` | Long-tail factor (`1` = balanced, `200` = extreme) | `1` |
 | `--feature_times` | Feature node groups | `10` |
 | `--enhance_times` | Enhancement node groups | `10` |
-| `--feature_size` | Width per group or `auto` | `256` |
-| `--reg` | Ridge regularization λ | `0.005` |
-| `--mapping_func` | Feature activation | `linear` |
-| `--enhance_func` | Enhancement activation | `relu` |
-| `--class_weight_beta` | ARBN β exponent | `0.5` |
+| `--feature_size` | Width per group or `auto` | `1024` |
+| `--reg` | Ridge regularization λ | `10.0` |
+| `--mapping_func` | Feature activation | `gelu` |
+| `--enhance_func` | Enhancement activation | `gelu` |
+| `--input_preprocess` | Input transform for random nodes (`none`/`center`/`center_l2`) | `none` |
+| `--supervised_features` | Label-aware MLP hidden width (`0` = off) | `0` |
+| `--supervised_epochs` | Label-aware MLP epochs | `45` |
+| `--supervised_batch_size` | Label-aware MLP mini-batch size | `512` |
+| `--supervised_learning_rate` | Label-aware MLP Adam learning rate | `0.001` |
+| `--supervised_weight_decay` | Label-aware MLP L2 weight decay | `0.00001` |
+| `--supervised_preprocess` | Input transform for label-aware MLP | `center_l2` |
+| `--attention_scale` | AttnBLS dynamic gate strength | `0.1` |
+| `--attention_prior` | AttnBLS static prior strength | `0.2` |
+| `--attention_temperature` | AttnBLS softmax temperature | `2.0` |
+| `--transductive_rounds` | TRBLS graph refinement rounds (`0` = quota only) | `1` |
+| `--transductive_neighbors` | TRBLS cosine k-NN graph size | `20` |
+| `--transductive_bandwidth` | TRBLS similarity bandwidth | `0.08` |
+| `--transductive_temperature` | TRBLS score temperature | `0.4` |
+| `--transductive_damping` | TRBLS graph-term damping | `0.05` |
+| `--transductive_sinkhorn_steps` | TRBLS Sinkhorn iterations (`0` = off) | `100` |
+| `--class_weight_beta` | ARBN / ELM β exponent | `0.5` |
 | `--no_adaptive_reg` | Disable ARBN re-weighting | `False` |
+| `--ffn_hidden_dims` | FFN hidden widths (`none` = linear probe) | `256,256` |
+| `--ffn_activation` | FFN hidden activation | `relu` |
+| `--ffn_learning_rate` | FFN peak AdamW learning rate | `0.001` |
+| `--ffn_epochs` | FFN training epochs | `60` |
+| `--ffn_batch_size` | FFN mini-batch size | `256` |
+| `--ffn_weight_decay` | FFN decoupled weight decay | `0.0001` |
+| `--ffn_dropout` | FFN hidden dropout | `0.0` |
+| `--elm_hidden` | ELM hidden node count | `1024` |
+| `--elm_activation` | ELM hidden activation | `relu` |
+| `--elm_orthogonalize` | QR-orthogonalize ELM input weights | `False` |
 | `--enhance_epoch` | Incremental rounds | `0` |
 | `--enhance_nodes` | Nodes per round | `10` |
 | `--seed` | Random seed | `42` |
@@ -341,29 +547,40 @@ Both models achieve Top-5 roughly **double** the Top-1 accuracy. The correct cla
 
 ```
 BLS/
-├── loader/
-│   ├── data_loader.py           # Dataset loading + long-tail distribution
-│   └── model_loader.py          # Pickle serialization
-├── models/
-│   ├── __init__.py              # BLS / ARBN exports
-│   ├── node_generator.py        # Shared NodeGenerator + activations
-│   ├── bls.py                   # Standard Broad Learning System
-│   └── arbn.py                  # Adaptive Re-weighting Broad Network
+├── src/
+│   ├── model/
+│   │   ├── __init__.py          # Model exports / registry
+│   │   ├── node_generator.py    # Shared NodeGenerator + activations
+│   │   ├── solvers.py           # Ridge solvers + softmax
+│   │   ├── bls.py               # Original Broad Learning System
+│   │   ├── attnbls.py           # Attention-weighted BLS
+│   │   ├── trbls.py             # Transductive refined BLS
+│   │   ├── arbn.py              # Adaptive Re-weighting Broad Network
+│   │   ├── ffn.py               # Iteratively trained FFN baseline
+│   │   └── elm.py               # Closed-form ELM baseline
+│   ├── backbone/                # Backbone drivers for feature extraction
+│   ├── dataset/
+│   │   └── data_loader.py       # Dataset loading + long-tail distribution
+│   ├── trainer/
+│   │   ├── trainer.py           # Training / evaluation orchestration
+│   │   └── cli.py               # Command-line interface
+│   └── utils/
+│       ├── metrics.py           # Evaluation metrics, visualization helpers
+│       └── serialization.py     # Pickle model serialization
 ├── tests/
 │   ├── test_node_generator.py   # 30 tests — activations, orthogonalization, update
 │   ├── test_bls.py              # 25 tests — fit/predict/edge cases
 │   ├── test_arbn.py             # 17 tests — weights/adaptive/incremental
 │   ├── test_consistency.py      #  6 tests — BLS≈ARBN equivalence, tail recall
 │   ├── test_serialization.py    #  3 tests — save/load roundtrip
+│   ├── test_attnbls.py          # AttnBLS attention/refinement tests
+│   ├── test_trbls.py            # TRBLS transductive refinement tests
 │   └── test_utils.py            #  8 tests — accuracy/metrics utilities
 ├── scripts/
-│   ├── run_all_experiments.sh   # Batch run all 40 configurations
-│   └── collect_results.py       # Parse logs → Markdown tables
-├── main.py                      # CLI training & evaluation
-├── utils.py                     # Metrics, visualization helpers
+│   └── compare.py               # Multi-model comparison + Markdown report
+├── main.py                      # Thin CLI entry point
 ├── web/
 │   └── index.html               # 🌐 Single-file interactive BLS visualization demo
-├── IMPROVEMENT.md               # Code review & improvement log
 ├── requirements.txt
 └── README.md
 ```

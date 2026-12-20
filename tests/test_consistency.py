@@ -2,8 +2,8 @@
 
 import pytest
 import numpy as np
-from models.bls import BLS
-from models.arbn import ARBN
+from src.model.bls import BLS
+from src.model.arbn import ARBN
 
 
 @pytest.fixture

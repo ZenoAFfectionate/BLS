@@ -1,8 +1,8 @@
-"""Tests for the BLS model (models/bls.py)."""
+"""Tests for the BLS model (src/model/bls.py)."""
 
 import pytest
 import numpy as np
-from models.bls import BLS
+from src.model.bls import BLS
 
 
 @pytest.fixture
@@ -284,3 +284,294 @@ class TestBLSEdgeCases:
         model.fit(X, y)
         proba = model.predict_proba(X)
         assert proba.shape == (1, 2)
+
+
+# -----------------------------------------------------------------------
+#  Default configuration
+# -----------------------------------------------------------------------
+
+class TestBLSDefaults:
+    def test_defaults_use_nonlinear_gelu_nodes(self):
+        params = BLS().get_params()
+        assert params["mapping_function"] == "gelu"
+        assert params["enhance_function"] == "gelu"
+        assert params["feature_size"] == "auto"
+        assert params["reg"] == 10.0
+
+    def test_compare_and_cli_defaults(self):
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (root / "scripts" / "compare.py").read_text()
+        assert 'default="gelu"' in text
+        assert 'default=1024' in text
+        assert 'default=10.0' in text
+        cli_text = (root / "src" / "trainer" / "cli.py").read_text()
+        assert 'default="gelu"' in cli_text
+        assert 'default=1024' in cli_text
+        assert 'default=10.0' in cli_text
+
+
+# -----------------------------------------------------------------------
+#  Input preprocessing and label-aware feature branch
+# -----------------------------------------------------------------------
+
+class TestBLSFeatureLearning:
+    def test_defaults_preserve_plain_bls(self, simple_data):
+        X, y = simple_data
+        params = BLS().get_params()
+        assert params["input_preprocess"] == "none"
+        assert params["supervised_features"] == 0
+        assert params["supervised_preprocess"] == "center_l2"
+        model = BLS(feature_times=2, enhance_times=2, n_classes=2,
+                    feature_size=8).fit(X, y)
+        assert model.label_aware_W1_ is None
+        assert model._input_mean_ is None
+        assert model.feature_dim_ == 2 * 8 + 2 * 8
+
+    def test_input_preprocess_center_l2(self, simple_data):
+        X, y = simple_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=2, feature_size=8,
+            input_preprocess="center_l2", random_state=0,
+        ).fit(X, y)
+        assert model._input_mean_ is not None
+        np.testing.assert_allclose(
+            model._input_mean_, X.mean(axis=0), rtol=1e-5, atol=1e-5
+        )
+        proba = model.predict_proba(X)
+        assert proba.shape == (X.shape[0], 2)
+        assert np.all(np.isfinite(proba))
+        np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-5)
+
+    def test_supervised_features_alignment_and_increment(self, simple_data):
+        X, y = simple_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=2, feature_size=8,
+            input_preprocess="center_l2", supervised_features=8,
+            supervised_epochs=2, supervised_batch_size=32,
+            random_state=0,
+        ).fit(X, y)
+        base_dim = 2 * 8 + 2 * 8
+        assert model.feature_dim_ == base_dim + 8
+        assert model.label_aware_W1_.shape == (X.shape[1], 8)
+        assert model.W.shape[0] == base_dim + 8
+
+        F = model.transform(X)
+        hidden = model._transform_label_aware_features(X)
+        np.testing.assert_allclose(F[:, :8], hidden, atol=0.0, rtol=0.0)
+        assert F.shape[1] == model.W.shape[0]
+
+        model.add_enhancement_nodes(X, y, num_nodes=4)
+        F2 = model.transform(X)
+        assert F2.shape[1] == model.W.shape[0]
+        np.testing.assert_allclose(F2[:, :8], hidden, atol=0.0, rtol=0.0)
+        assert model._A_for_incremental.shape[1] == model.W.shape[0]
+        assert model.predict(X).shape == (X.shape[0],)
+
+    def test_reset_clears_feature_learning_state(self, simple_data):
+        X, y = simple_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=2, feature_size=8,
+            input_preprocess="center", supervised_features=4,
+            supervised_epochs=1, supervised_batch_size=32,
+            random_state=0,
+        ).fit(X, y)
+        assert model.label_aware_W1_ is not None
+        assert model._input_mean_ is not None
+        model.reset()
+        assert model.label_aware_W1_ is None
+        assert model._input_mean_ is None
+        assert model._supervised_input_mean_ is None
+        assert model.label_aware_dim_ == 0
+        assert not model.is_fitted
+
+    def test_invalid_feature_learning_params(self, simple_data):
+        X, y = simple_data
+        with pytest.raises(ValueError):
+            BLS(
+                feature_times=2, enhance_times=2, n_classes=2,
+                feature_size=8, input_preprocess="zca",
+            ).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(
+                feature_times=2, enhance_times=2, n_classes=2,
+                feature_size=8, supervised_features=-1,
+            ).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(
+                feature_times=2, enhance_times=2, n_classes=2,
+                feature_size=8, supervised_features=4,
+                supervised_epochs=0,
+            ).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(
+                feature_times=2, enhance_times=2, n_classes=2,
+                feature_size=8, supervised_features=4,
+                supervised_preprocess="bad",
+            ).fit(X, y)
+
+    def test_clone_and_pickle_preserve_feature_learning(self, simple_data):
+        import pickle
+        from sklearn.base import clone
+
+        X, y = simple_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=2, feature_size=8,
+            input_preprocess="center_l2", supervised_features=8,
+            supervised_epochs=2, supervised_batch_size=32,
+            random_state=0,
+        ).fit(X, y)
+        proba = model.predict_proba(X)
+
+        cloned = clone(model)
+        assert cloned.supervised_features == 8
+        assert cloned.input_preprocess == "center_l2"
+        assert cloned.supervised_preprocess == "center_l2"
+
+        loaded = pickle.loads(pickle.dumps(model))
+        np.testing.assert_allclose(loaded.predict_proba(X), proba, atol=1e-6)
+        assert loaded.feature_dim_ == model.feature_dim_
+        assert loaded.label_aware_W1_.shape == model.label_aware_W1_.shape
+
+
+class TestBLSNodeLearning:
+    def _kwargs(self, **overrides):
+        kwargs = dict(
+            feature_times=2,
+            enhance_times=2,
+            n_classes=2,
+            feature_size=8,
+            reg=0.1,
+            random_state=0,
+            learnable_nodes=True,
+            node_learning_epochs=2,
+            node_learning_batch_size=32,
+            node_learning_learning_rate=1e-3,
+            node_learning_weight_decay=1e-5,
+        )
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_defaults_keep_nodes_fixed(self, simple_data):
+        X, y = simple_data
+        params = BLS().get_params()
+        assert params["node_mode"] == "fix"
+        assert params["learnable_nodes"] is False
+        assert params["node_learning_epochs"] == 10
+        assert params["node_learning_batch_size"] == 256
+        assert params["node_learning_learning_rate"] == 1e-3
+        assert params["node_learning_weight_decay"] == 1e-5
+
+    def test_node_weights_are_learned(self, simple_data):
+        X, y = simple_data
+        model = BLS(**self._kwargs()).fit(X, y)
+        fixed = BLS(**self._kwargs(learnable_nodes=False)).fit(X, y)
+        assert model.is_fitted
+        assert model.predict(X).shape == (X.shape[0],)
+        assert model.transform(X).shape == (X.shape[0], model.W.shape[0])
+        assert not np.allclose(
+            np.hstack(model.mapping_generator.Wlist),
+            np.hstack(fixed.mapping_generator.Wlist),
+        )
+        assert not np.allclose(
+            np.hstack(model.enhance_generator.Wlist),
+            np.hstack(fixed.enhance_generator.Wlist),
+        )
+
+    def test_learnable_nodes_incremental(self, simple_data):
+        X, y = simple_data
+        model = BLS(**self._kwargs()).fit(X, y)
+        old_dim = model.feature_dim_
+        model.add_enhancement_nodes(X, y, num_nodes=4)
+        assert model.feature_dim_ == old_dim + 4
+        assert model.transform(X).shape[1] == model.W.shape[0]
+        assert model.predict_proba(X).shape == (X.shape[0], 2)
+
+    def test_learnable_nodes_validation(self, simple_data):
+        X, y = simple_data
+        with pytest.raises(ValueError):
+            BLS(**self._kwargs(learnable_nodes="yes")).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(**self._kwargs(node_learning_epochs=0)).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(**self._kwargs(node_learning_batch_size=0)).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(**self._kwargs(node_learning_learning_rate=0.0)).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(**self._kwargs(node_learning_weight_decay=-1.0)).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(**self._kwargs(mapping_function="mish")).fit(X, y)
+
+    def test_learnable_nodes_clone_and_pickle(self, simple_data):
+        import pickle
+        from sklearn.base import clone
+
+        X, y = simple_data
+        model = BLS(**self._kwargs()).fit(X, y)
+        proba = model.predict_proba(X)
+
+        cloned = clone(model)
+        assert cloned.learnable_nodes is True
+        assert cloned.node_learning_epochs == 2
+
+        loaded = pickle.loads(pickle.dumps(model))
+        np.testing.assert_allclose(loaded.predict_proba(X), proba, atol=1e-6)
+        np.testing.assert_allclose(
+            np.hstack(loaded.mapping_generator.Wlist),
+            np.hstack(model.mapping_generator.Wlist),
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            np.hstack(loaded.enhance_generator.Wlist),
+            np.hstack(model.enhance_generator.Wlist),
+            atol=1e-6,
+        )
+
+    def test_node_mode_api_and_precedence(self, simple_data):
+        X, y = simple_data
+        base = dict(
+            feature_times=2, enhance_times=2, n_classes=2, feature_size=8,
+            reg=0.1, random_state=0, node_learning_epochs=1,
+            node_learning_batch_size=32,
+        )
+        learn = BLS(**base, node_mode="learn").fit(X, y)
+        alias = BLS(**base, learnable_nodes=True).fit(X, y)
+        learn_wins = BLS(
+            **base, node_mode="learn", learnable_nodes=False
+        ).fit(X, y)
+        fixed = BLS(**base, node_mode="fix").fit(X, y)
+        assert learn.is_fitted
+        np.testing.assert_allclose(
+            learn.predict_proba(X), learn_wins.predict_proba(X), atol=1e-6
+        )
+        assert not np.allclose(
+            np.hstack(learn.mapping_generator.Wlist),
+            np.hstack(fixed.mapping_generator.Wlist),
+        )
+        assert alias._resolve_node_mode() == "learn"
+        assert fixed._resolve_node_mode() == "fix"
+
+    def test_node_mode_invalid(self, simple_data):
+        X, y = simple_data
+        for bad in ("auto", "fixed", 1, None):
+            with pytest.raises(ValueError):
+                BLS(
+                    feature_times=2, enhance_times=2, n_classes=2,
+                    feature_size=8, node_mode=bad,
+                ).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(
+                feature_times=2, enhance_times=2, n_classes=2,
+                feature_size=8, learnable_nodes="yes",
+            ).fit(X, y)
+
+    def test_node_mode_learn_with_sparse(self, simple_data):
+        X, y = simple_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=2, feature_size=8,
+            use_sparse=True, node_mode="learn", node_learning_epochs=1,
+            node_learning_batch_size=32, random_state=0, reg=0.1,
+        ).fit(X, y)
+        assert model.mapping_generator.sparse_weights is not None
+        assert model.predict(X).shape == (X.shape[0],)
+        assert model.predict_proba(X).shape == (X.shape[0], 2)

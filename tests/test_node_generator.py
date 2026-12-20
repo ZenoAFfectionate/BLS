@@ -2,7 +2,7 @@
 
 import pytest
 import numpy as np
-from models.node_generator import (
+from src.model.node_generator import (
     NodeGenerator,
     ACTIVATIONS,
     DEFAULT_DTYPE,
@@ -185,6 +185,44 @@ class TestNodeGeneratorOrthogonalizeOutput:
         ng.output_transform_list = []
         with pytest.raises(RuntimeError, match="transforms are missing"):
             ng.transform(X)
+
+    def test_orthogonal_missing_means_raises(self):
+        ng = NodeGenerator("tanh", orthogonalize_output=True)
+        X = np.random.randn(50, 8).astype(DEFAULT_DTYPE)
+        ng.generate_nodes(X, feature_size=4, times=2)
+
+        ng.output_means = []
+        with pytest.raises(RuntimeError, match="output means are missing"):
+            ng.transform(X)
+
+    def test_orthogonal_output_centered_whitened(self):
+        ng = NodeGenerator("tanh", orthogonalize_output=True)
+        X = np.random.randn(400, 10).astype(DEFAULT_DTYPE)
+        out = ng.generate_nodes(X, feature_size=5, times=2)
+
+        for group in range(2):
+            block = out[:, group * 5 : (group + 1) * 5].astype(np.float64)
+            np.testing.assert_allclose(block.mean(axis=0), 0.0, atol=1e-4)
+            cov = block.T @ block / block.shape[0]
+            np.testing.assert_allclose(cov, np.eye(5), atol=2e-4)
+
+        np.testing.assert_allclose(
+            ng.transform(X), out, atol=1e-4, rtol=1e-4
+        )
+
+    def test_preactivation_scaling_avoids_saturation_across_scales(self):
+        rng = np.random.RandomState(0)
+        X = rng.randn(200, 6).astype(DEFAULT_DTYPE)
+        ng_small = NodeGenerator("tanh")
+        ng_large = NodeGenerator("tanh")
+        ng_small.generate_nodes(X, feature_size=5, times=1, rng=rng)
+        ng_large.generate_nodes(X * 100.0, feature_size=5, times=1, rng=rng)
+
+        for generator, data in ((ng_small, X), (ng_large, X * 100.0)):
+            W = generator.weights[0].astype(np.float64)
+            b = generator.biases[0].astype(np.float64)
+            pre = data.astype(np.float64) @ W + b
+            assert 0.3 < float(pre.std()) < 1.5
 
 
 class TestNodeGeneratorUpdate:

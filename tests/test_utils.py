@@ -2,9 +2,9 @@
 
 import pytest
 import numpy as np
-from models.bls import BLS
-from loader.data_loader import get_cls_num_list
-from utils import (
+from src.model.bls import BLS
+from src.dataset.data_loader import get_cls_num_list
+from src.utils import (
     accuracy,
     top_k_accuracy,
     evaluate_model,

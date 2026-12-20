@@ -1,8 +1,8 @@
-"""Tests for the ARBN model (models/arbn.py)."""
+"""Tests for the ARBN model (src/model/arbn.py)."""
 
 import pytest
 import numpy as np
-from models.arbn import ARBN
+from src.model.arbn import ARBN
 
 
 # -----------------------------------------------------------------------
