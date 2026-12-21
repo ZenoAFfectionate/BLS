@@ -9,6 +9,8 @@ Need for Deep Architecture. IEEE TNNLS.
 The class is organized around small overridable hooks so BLS variants
 (weighted / class-imbalanced readout, attention enhancement, custom
 solvers, ...) can subclass :class:`BLS` without copying the pipeline:
+``_fit_input_representation`` / ``_apply_input_representation``,
+``_fit_input_preprocess`` / ``_apply_input_preprocess``,
 ``_generate_mapping_nodes``, ``_generate_enhance_nodes``,
 ``_combine_nodes``, ``_transform_nodes``, ``_encode_targets``,
 ``_prepare_targets``, ``_ridge_solve``, ``_compute_pinv`` and
@@ -19,6 +21,7 @@ import logging
 import numpy as np
 from scipy.special import erf, expit
 from sklearn.base import BaseEstimator
+from sklearn.metrics import accuracy_score
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_array
 
@@ -26,7 +29,6 @@ from .node_generator import (
     DEFAULT_DTYPE,
     ACTIVATIONS,
     NodeGenerator,
-    get_activation,
 )
 from .solvers import (
     fit_primal_cholesky,
@@ -41,6 +43,150 @@ from .solvers import (
 logger = logging.getLogger(__name__)
 
 _PREPROCESS_MODES = ("none", "center", "center_l2")
+_INPUT_REPRESENTATIONS = ("none", "fisher_residual_pca")
+
+
+def _normalize_input_representation(value):
+    """Normalize the ``input_representation`` option."""
+    if not isinstance(value, str):
+        raise ValueError(
+            "input_representation must be a string in %s, got %r"
+            % (_INPUT_REPRESENTATIONS, value)
+        )
+    mode = value.strip().lower()
+    if mode not in _INPUT_REPRESENTATIONS:
+        raise ValueError(
+            "Unknown input_representation %r. Available: %s"
+            % (value, ", ".join(_INPUT_REPRESENTATIONS))
+        )
+    return mode
+
+
+def _fit_fisher_residual_representation(
+    X,
+    labels,
+    n_classes,
+    residual_components=64,
+    residual_energy_ratio=0.1,
+    fisher_reg=0.01,
+):
+    """Fit the supervised Fisher-discriminative + residual-PCA representation.
+
+    The fitted transform standardizes the input columns and produces two
+    blocks:
+
+    1. the ``min(n_classes - 1, n_present_classes - 1, n_features)``-dimensional
+       Fisher/LDA discriminative subspace (regularized within-class whitening
+       followed by between-class eigen-decomposition);
+    2. the leading principal components of the orthogonal residual
+       complement, whitened and scaled so that the residual block carries
+       ``residual_energy_ratio`` of the total block variance.
+
+    Both blocks are merged into a single linear projection so applying the
+    fitted representation is one matrix multiplication.
+    """
+    X64 = np.asarray(X, dtype=np.float64)
+    labels = np.asarray(labels, dtype=np.int64)
+    classes, inverse = np.unique(labels, return_inverse=True)
+    if classes.size < 2:
+        raise ValueError(
+            "input_representation='fisher_residual_pca' requires at least two "
+            "classes present in the training labels, got %d." % classes.size
+        )
+    n_samples, n_features = X64.shape
+    q_dim = min(int(n_classes) - 1, int(classes.size) - 1, n_features)
+    if q_dim <= 0:
+        raise ValueError(
+            "input_representation='fisher_residual_pca' needs n_classes >= 2 "
+            "and at least one input feature."
+        )
+
+    mean = X64.mean(axis=0)
+    std = X64.std(axis=0)
+    std = np.where(std < 1e-8, 1.0, std)
+    Z = (X64 - mean) / std
+
+    # Class means/counts via one-hot accumulation; class count is small.
+    onehot = np.zeros((n_samples, classes.size), dtype=np.float64)
+    onehot[np.arange(n_samples), inverse] = 1.0
+    counts = onehot.sum(axis=0)
+    means = (onehot.T @ Z) / counts[:, None]
+    grand = Z.mean(axis=0)
+
+    residual = Z - means[inverse]
+    Sw = (residual.T @ residual) / float(n_samples)
+    mean_centered = means - grand
+    Sb = (mean_centered.T * counts) @ mean_centered / float(n_samples)
+    Sw = 0.5 * (Sw + Sw.T)
+    Sb = 0.5 * (Sb + Sb.T)
+
+    # Regularized within-class whitening.
+    trace_scale = float(np.trace(Sw)) / float(max(n_features, 1))
+    if not np.isfinite(trace_scale) or trace_scale <= 0.0:
+        trace_scale = 1.0
+    Sw_reg = Sw + float(fisher_reg) * trace_scale * np.eye(n_features)
+    evals, evecs = np.linalg.eigh(Sw_reg)
+    evals = np.maximum(evals, 1e-12)
+    Ww = (evecs / np.sqrt(evals)[None, :]) @ evecs.T
+
+    # Discriminative subspace: leading eigenvectors of Whiten(Sb).
+    M = Ww @ Sb @ Ww
+    M = 0.5 * (M + M.T)
+    eig_m, U = np.linalg.eigh(M)
+    order = np.argsort(eig_m)[::-1][:q_dim]
+    P = Ww @ U[:, order]
+    q_fit = Z @ P
+    q_std = np.maximum(q_fit.std(axis=0), 1e-8)
+    fisher_proj = P / q_std[None, :]
+
+    # Orthonormal basis of the discriminative subspace for residual deflation.
+    orth_basis, _ = np.linalg.qr(P, mode="reduced")
+
+    residual_proj = np.zeros((n_features, 0), dtype=np.float64)
+    k_dim = int(residual_components)
+    frac = float(residual_energy_ratio)
+    if k_dim > 0 and frac > 0.0:
+        Z_res = Z - (Z @ orth_basis) @ orth_basis.T
+        cov = (Z_res.T @ Z_res) / float(n_samples)
+        cov = 0.5 * (cov + cov.T)
+        evp, Vp = np.linalg.eigh(cov)
+        order_r = np.argsort(evp)[::-1]
+        max_ev = float(evp[order_r[0]]) if order_r.size else 0.0
+        if max_ev > 0.0:
+            keep = [i for i in order_r if evp[i] > 1e-10 * max_ev][:k_dim]
+            if keep:
+                Vk = Vp[:, keep]
+                evk = np.maximum(evp[keep], 1e-12)
+                r_fit = (Z_res @ Vk) / np.sqrt(evk)[None, :]
+                r_std = np.maximum(r_fit.std(axis=0), 1e-8)
+                b = np.sqrt(
+                    frac / max(1.0 - frac, 1e-12) * q_dim / float(len(keep))
+                )
+                residual_proj = Vk * (
+                    b / (np.sqrt(evk) * r_std)
+                )[None, :]
+
+    if residual_proj.shape[1]:
+        # Fold residual deflation into the projection weights so applying the
+        # representation needs only one matrix multiplication.
+        residual_proj = residual_proj - orth_basis @ (
+            orth_basis.T @ residual_proj
+        )
+    projection = np.hstack((fisher_proj, residual_proj))
+
+    return {
+        "mean": mean,
+        "std": std,
+        "projection": projection,
+        "fisher_dim": int(fisher_proj.shape[1]),
+        "residual_dim": int(residual_proj.shape[1]),
+    }
+
+
+def _apply_fisher_residual_representation(X, state):
+    """Apply a fitted Fisher + residual PCA input representation."""
+    Z = (np.asarray(X, dtype=np.float64) - state["mean"]) / state["std"]
+    return (Z @ state["projection"]).astype(DEFAULT_DTYPE, copy=False)
 
 
 def _normalize_preprocess_mode(value, name):
@@ -62,13 +208,13 @@ def _apply_centering_and_l2(X, mean, mode):
     """Apply a fitted ``none``/``center``/``center_l2`` input transform."""
     if mode == "none" or mean is None:
         return X
-    X64 = np.asarray(X, dtype=np.float32) - np.asarray(
-        mean, dtype=np.float32
+    centered = np.asarray(X, dtype=DEFAULT_DTYPE) - np.asarray(
+        mean, dtype=DEFAULT_DTYPE
     )
     if mode == "center_l2":
-        norms = np.linalg.norm(X64, axis=1, keepdims=True)
-        X64 = X64 / np.maximum(norms, 1e-12)
-    return X64.astype(DEFAULT_DTYPE, copy=False)
+        norms = np.linalg.norm(centered, axis=1, keepdims=True)
+        centered = centered / np.maximum(norms, 1e-12)
+    return centered.astype(DEFAULT_DTYPE, copy=False)
 
 
 _LEARNABLE_ACTIVATIONS = (
@@ -119,7 +265,7 @@ def _activation_and_derivative(name, z):
         pdf = np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
         return z * cdf, cdf + z * pdf
     raise ValueError(
-        "learnable_nodes does not support activation %r; supported: %s"
+        "node_mode='learn' does not support activation %r; supported: %s"
         % (name, ", ".join(_LEARNABLE_ACTIVATIONS))
     )
 
@@ -257,7 +403,7 @@ def _train_label_aware_features(
     """Train a one-hidden-layer ReLU MLP for label-aware hidden features.
 
     The auxiliary network is trained with softmax cross-entropy and Adam
-    (mean loss over each mini-batch, decoupled L2 weight decay), then
+    (mean loss over each mini-batch with L2 weight decay), then
     frozen; its hidden activations are prepended to the BLS node matrix so
     the closed-form ridge readout can combine random and supervised
     features.  Returns ``(W1, b1, W2, b2, H)`` where ``H`` are the hidden
@@ -339,6 +485,54 @@ def _normalize_node_mode(value, name="node_mode"):
     )
 
 
+def _validate_integer(value, name, minimum=0, qualifier=None):
+    """Validate an integer hyperparameter (booleans are rejected)."""
+    if qualifier is None:
+        if minimum == 1:
+            qualifier = "a positive integer"
+        elif minimum == 0:
+            qualifier = "a non-negative integer"
+        else:
+            qualifier = "an integer >= %d" % minimum
+    message = "%s must be %s, got %r" % (name, qualifier, value)
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        ivalue = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if ivalue != value or ivalue < minimum:
+        raise ValueError(message)
+    return ivalue
+
+
+def _validate_float(
+    value, name, minimum=0.0, strict_min=False, exclusive_max=None
+):
+    """Validate a finite float hyperparameter."""
+    if exclusive_max is not None:
+        qualifier = "[%g, %g)" % (minimum, exclusive_max)
+    elif strict_min:
+        qualifier = "a positive finite number"
+    else:
+        qualifier = "a non-negative finite number"
+    message = "%s must be %s, got %r" % (name, qualifier, value)
+    try:
+        fvalue = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    invalid = not np.isfinite(fvalue)
+    if strict_min:
+        invalid = invalid or fvalue <= minimum
+    else:
+        invalid = invalid or fvalue < minimum
+    if exclusive_max is not None:
+        invalid = invalid or fvalue >= exclusive_max
+    if invalid:
+        raise ValueError(message)
+    return fvalue
+
+
 class BLS(BaseEstimator):
     """Broad Learning System.
 
@@ -376,6 +570,31 @@ class BLS(BaseEstimator):
         ``"center_l2"`` (subtract the training mean, then L2-normalize each
         sample).  Statistics are fit on the training data and reused by
         ``transform`` and ``add_enhancement_nodes``.
+    input_representation : str, default ``"none"``
+        Optional supervised input representation applied before
+        ``input_preprocess``.  ``"none"`` keeps the raw input.
+        ``"fisher_residual_pca"`` replaces the input with two standardized
+        blocks: the ``min(n_classes - 1, n_present_classes - 1, n_features)``
+        -dimensional Fisher/LDA discriminative subspace coordinates and the
+        top-PCA coordinates of the orthogonal residual complement.  The
+        residual block is scaled to
+        carry ``residual_energy_ratio`` of the total block variance.  This
+        concentrates the limited random-feature budget on task-relevant
+        directions instead of blind isotropic projections.  The fitted state
+        is reused by ``transform`` and ``add_enhancement_nodes``.
+    fisher_reg : float, default 0.01
+        Relative ridge regularization (as a fraction of the mean within-class
+        variance) used for within-class whitening when
+        ``input_representation="fisher_residual_pca"``.
+    residual_components : int, default 64
+        Number of top-PCA coordinates kept for the residual block of the
+        ``"fisher_residual_pca"`` input representation.  ``0`` disables the
+        residual block.
+    residual_energy_ratio : float, default 0.1
+        Fraction of the total variance of the ``"fisher_residual_pca"``
+        representation allocated to the residual block (the discriminative
+        block carries the remaining ``1 - residual_energy_ratio``).  Must lie
+        in ``[0, 1)``.
     supervised_features : int, default 0
         Width of the label-aware hidden feature branch.  ``0`` disables the
         branch and preserves plain BLS behaviour.  When positive, a
@@ -436,6 +655,10 @@ class BLS(BaseEstimator):
         enhance_size=None,
         random_state=None,
         input_preprocess="none",
+        input_representation="none",
+        fisher_reg=0.01,
+        residual_components=64,
+        residual_energy_ratio=0.1,
         supervised_features=0,
         supervised_epochs=45,
         supervised_batch_size=512,
@@ -462,6 +685,10 @@ class BLS(BaseEstimator):
         self.enhance_size = enhance_size
         self.random_state = random_state
         self.input_preprocess = input_preprocess
+        self.input_representation = input_representation
+        self.fisher_reg = fisher_reg
+        self.residual_components = residual_components
+        self.residual_energy_ratio = residual_energy_ratio
         self.supervised_features = supervised_features
         self.supervised_epochs = supervised_epochs
         self.supervised_batch_size = supervised_batch_size
@@ -515,6 +742,7 @@ class BLS(BaseEstimator):
         """Reset optional preprocessing / label-aware feature state."""
         self._input_preprocess_mode_ = "none"
         self._input_mean_ = None
+        self._input_repr_state_ = None
         self._supervised_preprocess_mode_ = "none"
         self._supervised_input_mean_ = None
         self.label_aware_W1_ = None
@@ -570,26 +798,25 @@ class BLS(BaseEstimator):
     def _node_learning_enabled(self):
         return self._resolve_node_mode() == "learn"
 
+    def _validate_input_representation_hyperparameters(self):
+        """Validate the optional supervised input representation options."""
+        mode = _normalize_input_representation(self.input_representation)
+        if mode == "none":
+            return
+        _validate_float(self.fisher_reg, "fisher_reg")
+        _validate_integer(self.residual_components, "residual_components")
+        _validate_float(
+            self.residual_energy_ratio,
+            "residual_energy_ratio",
+            exclusive_max=1.0,
+        )
+
     def _validate_hyperparameters(self):
-        reg = float(self.reg)
-        if not np.isfinite(reg) or reg < 0:
-            raise ValueError(
-                "reg must be a finite non-negative number, got %s" % (self.reg,)
-            )
-        n_classes = int(self.n_classes)
-        if n_classes != self.n_classes or n_classes < 2:
-            raise ValueError(
-                "n_classes must be an integer >= 2, got %s" % (self.n_classes,)
-            )
-        for name, value in (
-            ("feature_times", self.feature_times),
-            ("enhance_times", self.enhance_times),
-        ):
-            ivalue = int(value)
-            if ivalue != value or ivalue <= 0:
-                raise ValueError(
-                    "%s must be a positive integer, got %s" % (name, value)
-                )
+        """Validate all hyperparameters before fitting."""
+        _validate_float(self.reg, "reg")
+        _validate_integer(self.n_classes, "n_classes", minimum=2)
+        _validate_integer(self.feature_times, "feature_times", minimum=1)
+        _validate_integer(self.enhance_times, "enhance_times", minimum=1)
         if self.mapping_function not in ACTIVATIONS:
             raise ValueError(
                 "Unknown mapping_function %r. Available: %s"
@@ -601,95 +828,51 @@ class BLS(BaseEstimator):
                 % (self.enhance_function, sorted(ACTIVATIONS))
             )
         _normalize_preprocess_mode(self.input_preprocess, "input_preprocess")
+        self._validate_input_representation_hyperparameters()
         _normalize_preprocess_mode(
             self.supervised_preprocess, "supervised_preprocess"
         )
-        sup_features = self.supervised_features
-        if isinstance(sup_features, (bool, np.bool_)):
-            raise ValueError(
-                "supervised_features must be a non-negative integer, got %r"
-                % (sup_features,)
-            )
-        try:
-            sup_dim = int(sup_features)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "supervised_features must be a non-negative integer, got %r"
-                % (sup_features,)
-            ) from exc
-        if sup_dim != sup_features or sup_dim < 0:
-            raise ValueError(
-                "supervised_features must be a non-negative integer, got %r"
-                % (sup_features,)
-            )
+        sup_dim = _validate_integer(
+            self.supervised_features, "supervised_features"
+        )
         if sup_dim > 0:
-            if isinstance(self.supervised_epochs, (bool, np.bool_)):
-                raise ValueError(
-                    "supervised_epochs must be a positive integer, got %r"
-                    % (self.supervised_epochs,)
-                )
-            epochs = int(self.supervised_epochs)
-            if epochs != self.supervised_epochs or epochs <= 0:
-                raise ValueError(
-                    "supervised_epochs must be a positive integer, got %r"
-                    % (self.supervised_epochs,)
-                )
-            if isinstance(self.supervised_batch_size, (bool, np.bool_)):
-                raise ValueError(
-                    "supervised_batch_size must be a positive integer, got %r"
-                    % (self.supervised_batch_size,)
-                )
-            batch = int(self.supervised_batch_size)
-            if batch != self.supervised_batch_size or batch <= 0:
-                raise ValueError(
-                    "supervised_batch_size must be a positive integer, got %r"
-                    % (self.supervised_batch_size,)
-                )
-            lr = float(self.supervised_learning_rate)
-            if not np.isfinite(lr) or lr <= 0.0:
-                raise ValueError(
-                    "supervised_learning_rate must be a positive finite "
-                    "number, got %s" % (self.supervised_learning_rate,)
-                )
-            wd = float(self.supervised_weight_decay)
-            if not np.isfinite(wd) or wd < 0.0:
-                raise ValueError(
-                    "supervised_weight_decay must be a non-negative finite "
-                    "number, got %s" % (self.supervised_weight_decay,)
-                )
+            _validate_integer(
+                self.supervised_epochs, "supervised_epochs", minimum=1
+            )
+            _validate_integer(
+                self.supervised_batch_size,
+                "supervised_batch_size",
+                minimum=1,
+            )
+            _validate_float(
+                self.supervised_learning_rate,
+                "supervised_learning_rate",
+                strict_min=True,
+            )
+            _validate_float(
+                self.supervised_weight_decay,
+                "supervised_weight_decay",
+            )
         if self._node_learning_enabled():
-            for name, value in (
-                ("node_learning_epochs", self.node_learning_epochs),
-                ("node_learning_batch_size", self.node_learning_batch_size),
-            ):
-                if isinstance(value, (bool, np.bool_)):
-                    raise ValueError(
-                        "%s must be a positive integer, got %r" % (name, value)
-                    )
-                try:
-                    ivalue = int(value)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "%s must be a positive integer, got %r"
-                        % (name, value)
-                    ) from exc
-                if ivalue != value or ivalue <= 0:
-                    raise ValueError(
-                        "%s must be a positive integer, got %r"
-                        % (name, value)
-                    )
-            lr = float(self.node_learning_learning_rate)
-            if not np.isfinite(lr) or lr <= 0.0:
-                raise ValueError(
-                    "node_learning_learning_rate must be a positive finite "
-                    "number, got %s" % (self.node_learning_learning_rate,)
-                )
-            wd = float(self.node_learning_weight_decay)
-            if not np.isfinite(wd) or wd < 0.0:
-                raise ValueError(
-                    "node_learning_weight_decay must be a non-negative finite "
-                    "number, got %s" % (self.node_learning_weight_decay,)
-                )
+            _validate_integer(
+                self.node_learning_epochs,
+                "node_learning_epochs",
+                minimum=1,
+            )
+            _validate_integer(
+                self.node_learning_batch_size,
+                "node_learning_batch_size",
+                minimum=1,
+            )
+            _validate_float(
+                self.node_learning_learning_rate,
+                "node_learning_learning_rate",
+                strict_min=True,
+            )
+            _validate_float(
+                self.node_learning_weight_decay,
+                "node_learning_weight_decay",
+            )
             for name, value in (
                 ("mapping_function", self.mapping_function),
                 ("enhance_function", self.enhance_function),
@@ -706,32 +889,15 @@ class BLS(BaseEstimator):
         if isinstance(spec, str) and spec.strip().lower() == "auto":
             feat_size = int(X.shape[1])
         else:
-            try:
-                feat_size = int(spec)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    "feature_size must be 'auto' or a positive integer, "
-                    "got %r" % (spec,)
-                ) from exc
-            if feat_size <= 0:
-                raise ValueError(
-                    "feature_size must be a positive integer, got %r" % (spec,)
-                )
+            feat_size = _validate_integer(
+                spec, "feature_size", minimum=1
+            )
         if self.enhance_size is None:
             enhance_size = feat_size
         else:
-            try:
-                enhance_size = int(self.enhance_size)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    "enhance_size must be None or a positive integer, "
-                    "got %r" % (self.enhance_size,)
-                ) from exc
-            if enhance_size <= 0:
-                raise ValueError(
-                    "enhance_size must be a positive integer, got %r"
-                    % (self.enhance_size,)
-                )
+            enhance_size = _validate_integer(
+                self.enhance_size, "enhance_size", minimum=1
+            )
         return feat_size, enhance_size
 
     def _check_X(self, X):
@@ -867,12 +1033,15 @@ class BLS(BaseEstimator):
         """Cache primal Cholesky factor only when it is cheap and valid."""
         return fit_primal_cholesky(A, self.reg)
 
-    def _incremental_ridge_update(self, A_old, H_new, Y, chol_L):
-        """Update ridge solution when appending columns ``H_new``.
+    def _incremental_ridge_update(
+        self, A_old, H_new, Y, chol_L, return_factor=False
+    ):
+        """Update the ridge solution when appending columns ``H_new``.
 
-        Reuses the stored Cholesky factor of ``A_old^T A_old + λI``
-        through a Schur-complement update.  Falls back to a full solve
-        if the Schur complement cannot be stably factorized.
+        Reuses the stored Cholesky factor of ``A_old^T A_old + λI`` through
+        a Schur-complement update. Falls back to a full solve if the Schur
+        complement cannot be stably factorized. Returns ``W`` or
+        ``(W, updated_chol_L)`` when ``return_factor=True``.
         """
         return incremental_ridge_update(
             A_old,
@@ -882,6 +1051,7 @@ class BLS(BaseEstimator):
             reg=self.reg,
             chol_L=chol_L,
             dtype=DEFAULT_DTYPE,
+            return_factor=return_factor,
         )
 
     # ------------------------------------------------------------------
@@ -909,8 +1079,55 @@ class BLS(BaseEstimator):
     #  Optional input preprocessing and label-aware feature branch
     # ------------------------------------------------------------------
 
-    def _fit_input_preprocess(self, X):
-        """Fit the random-node input transform and return transformed X."""
+    def _fit_input_representation(self, X, labels=None):
+        """Fit the optional supervised input representation and transform ``X``.
+
+        Subclasses with a custom ``fit`` pipeline should call this before
+        node generation (passing training labels) or simply delegate to
+        ``_fit_input_preprocess``.  Returns the represented input.
+        """
+        mode = _normalize_input_representation(self.input_representation)
+        if mode == "none":
+            self._input_repr_state_ = None
+            return X
+        if labels is None:
+            raise ValueError(
+                "input_representation=%r requires training labels; "
+                "pass labels to _fit_input_preprocess."
+                % (self.input_representation,)
+            )
+        self._input_repr_state_ = _fit_fisher_residual_representation(
+            X,
+            labels,
+            self.n_classes,
+            residual_components=int(self.residual_components),
+            residual_energy_ratio=float(self.residual_energy_ratio),
+            fisher_reg=float(self.fisher_reg),
+        )
+        return _apply_fisher_residual_representation(
+            X, self._input_repr_state_
+        )
+
+    def _apply_input_representation(self, X):
+        """Apply the fitted optional supervised input representation."""
+        mode = _normalize_input_representation(self.input_representation)
+        if mode == "none":
+            return X
+        state = getattr(self, "_input_repr_state_", None)
+        if state is None:
+            raise RuntimeError(
+                "Input representation is not fitted. Call fit() first."
+            )
+        return _apply_fisher_residual_representation(X, state)
+
+    def _fit_input_preprocess(self, X, labels=None):
+        """Fit the random-node input transform and return transformed X.
+
+        The optional supervised representation is fitted first (it needs
+        training labels), then the optional centering/L2 preprocessing is
+        fitted on its output.
+        """
+        X = self._fit_input_representation(X, labels=labels)
         mode = _normalize_preprocess_mode(
             self.input_preprocess, "input_preprocess"
         )
@@ -926,6 +1143,7 @@ class BLS(BaseEstimator):
 
     def _apply_input_preprocess(self, X):
         """Apply the fitted random-node input transform to ``X``."""
+        X = self._apply_input_representation(X)
         return _apply_centering_and_l2(
             X,
             getattr(self, "_input_mean_", None),
@@ -950,6 +1168,9 @@ class BLS(BaseEstimator):
                 % (self.supervised_features,)
             ) from exc
         if hidden_dim <= 0:
+            self._supervised_preprocess_mode_ = "none"
+            self._supervised_input_mean_ = None
+            self.label_aware_dim_ = 0
             return None
 
         mode = _normalize_preprocess_mode(
@@ -1107,7 +1328,9 @@ class BLS(BaseEstimator):
         enhance.sparse_weights = None
 
         # Rebuild node outputs through the same pipeline used at prediction
-        # time, allowing variant hooks to refresh calibrated state first.
+        # time. The first pass feeds the refresh hook, whose calibrated state
+        # (for example variant attention) may change the mapping transform, so
+        # the mapping nodes are recomputed afterwards.
         mapping_input = self._node_learning_input(X_in)
         mapping_nodes = mapping.transform(mapping_input)
         self._refresh_variant_node_state_after_learning(
@@ -1119,19 +1342,7 @@ class BLS(BaseEstimator):
             self._enhancement_input_for_learning(mapping_nodes),
             dtype=DEFAULT_DTYPE,
         )
-        if enhance.orthogonalize_output:
-            activation = get_activation(self.enhance_function)
-            transforms = []
-            means = []
-            for W, b in zip(enhance.weights, enhance.biases):
-                H = activation(enhance_input @ W + b)
-                _, transform, mean = enhance.fit_orthogonal_output_transform(
-                    H, return_mean=True
-                )
-                transforms.append(transform)
-                means.append(mean)
-            enhance.output_transforms = transforms
-            enhance.output_means = means
+        enhance.refit_output_transforms(enhance_input)
         enhance_nodes = enhance.transform(enhance_input)
         return (
             np.asarray(mapping_nodes, dtype=DEFAULT_DTYPE),
@@ -1208,7 +1419,7 @@ class BLS(BaseEstimator):
 
         self._validate_hyperparameters()
         feat_size, enhance_size = self._resolve_node_sizes(X)
-        Y, _ = self._prepare_targets(y, X.shape[0])
+        Y, labels = self._prepare_targets(y, X.shape[0])
         weights = self._prepare_sample_weight(sample_weight, X.shape[0])
 
         if self.is_fitted:
@@ -1220,8 +1431,8 @@ class BLS(BaseEstimator):
         self.enhance_size_ = enhance_size
         self._sample_weight = weights
 
-        # Optional input centering / L2 normalization for random nodes.
-        X_in = self._fit_input_preprocess(X)
+        # Optional input representation and centering / L2 normalization.
+        X_in = self._fit_input_preprocess(X, labels=labels)
 
         # 1. Feature / mapping nodes.
         mapping_nodes = self._generate_mapping_nodes(X_in, feat_size)
@@ -1286,7 +1497,7 @@ class BLS(BaseEstimator):
         """
         self._check_fitted()
         X = self._check_X(X)
-        num_nodes = int(num_nodes)
+        num_nodes = _validate_integer(num_nodes, "num_nodes", minimum=0)
         if num_nodes <= 0:
             return self
         if num_nodes > X.shape[0]:
@@ -1315,14 +1526,11 @@ class BLS(BaseEstimator):
         A_new = np.hstack((A_old, new_nodes)).astype(DEFAULT_DTYPE, copy=False)
 
         if self._chol_L is not None:
-            self.W, self._chol_L = incremental_ridge_update(
+            self.W, self._chol_L = self._incremental_ridge_update(
                 A_old_fit,
                 H_new_fit,
                 Y_fit,
-                W_old=self.W,
-                reg=self.reg,
-                chol_L=self._chol_L,
-                dtype=DEFAULT_DTYPE,
+                self._chol_L,
                 return_factor=True,
             )
         else:
@@ -1366,8 +1574,6 @@ class BLS(BaseEstimator):
 
     def score(self, X, y, sample_weight=None):
         """Mean accuracy of ``predict(X)`` against labels ``y``."""
-        from sklearn.metrics import accuracy_score
-
         y_true = np.asarray(y)
         if y_true.ndim == 2:
             y_true = np.argmax(y_true, axis=1)

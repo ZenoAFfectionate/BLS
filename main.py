@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Main training & evaluation script for BLS / ARBN.
+"""Main training & evaluation script for BLS.
 
 The implementation lives under :mod:`src.trainer`; this file is a thin CLI
 entry point kept for backward compatibility with existing commands.

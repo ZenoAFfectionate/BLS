@@ -33,7 +33,7 @@ import numpy as np
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_array
 
-from .bls import BLS
+from .bls import BLS, _validate_integer
 from .node_generator import DEFAULT_DTYPE
 
 
@@ -93,6 +93,10 @@ class AttnBLS(BLS):
         attention_prior=0.2,
         attention_temperature=2.0,
         input_preprocess="none",
+        input_representation="none",
+        fisher_reg=0.01,
+        residual_components=64,
+        residual_energy_ratio=0.1,
         supervised_features=0,
         supervised_epochs=45,
         supervised_batch_size=512,
@@ -119,6 +123,10 @@ class AttnBLS(BLS):
             enhance_size=enhance_size,
             random_state=random_state,
             input_preprocess=input_preprocess,
+            input_representation=input_representation,
+            fisher_reg=fisher_reg,
+            residual_components=residual_components,
+            residual_energy_ratio=residual_energy_ratio,
             supervised_features=supervised_features,
             supervised_epochs=supervised_epochs,
             supervised_batch_size=supervised_batch_size,
@@ -511,7 +519,7 @@ class AttnBLS(BLS):
         stages = self._resolve_attention_stages()
         query, _, _, _ = self._validate_attention_hyperparameters()
         feat_size, enhance_size = self._resolve_node_sizes(X)
-        Y, _ = self._prepare_targets(y, X.shape[0])
+        Y, labels = self._prepare_targets(y, X.shape[0])
         weights = self._prepare_sample_weight(sample_weight, X.shape[0])
 
         if self.is_fitted:
@@ -524,8 +532,8 @@ class AttnBLS(BLS):
         self._sample_weight = weights
         self.attention_stages_ = stages
 
-        # Optional input centering / L2 normalization before attention/nodes.
-        X_pre = self._fit_input_preprocess(X)
+        # Optional input representation and centering / L2 normalization.
+        X_pre = self._fit_input_preprocess(X, labels=labels)
 
         # 0. Calibrate the input attention on the training split.
         self._prepare_stage_attention("mapping", X_pre, Y, query)
@@ -562,8 +570,9 @@ class AttnBLS(BLS):
         )
         self.feature_dim_ = int(A.shape[1])
         A_fit, Y_fit = self._apply_sample_weight(A, Y, weights)
-        self.W = self._ridge_solve(A_fit, Y_fit)
-        self._chol_L = self._fit_cholesky(A_fit)
+        self.W, self._chol_L = self._ridge_solve(
+            A_fit, Y_fit, return_factor=True
+        )
         self._A_for_incremental = A
         self._Y_for_incremental = Y
         self.is_fitted = True
@@ -577,7 +586,7 @@ class AttnBLS(BLS):
         """
         self._check_fitted()
         X = self._check_X(X)
-        num_nodes = int(num_nodes)
+        num_nodes = _validate_integer(num_nodes, "num_nodes", minimum=0)
         if num_nodes <= 0:
             return self
         if num_nodes > X.shape[0]:
@@ -627,12 +636,13 @@ class AttnBLS(BLS):
         self.feature_dim_ = int(A_new.shape[1])
 
         if self._chol_L is not None:
-            self.W = self._incremental_ridge_update(
-                A_old_fit, H_new_fit, np.asarray(Y_fit, dtype=np.float64),
+            self.W, self._chol_L = self._incremental_ridge_update(
+                A_old_fit,
+                H_new_fit,
+                np.asarray(Y_fit, dtype=np.float64),
                 self._chol_L,
+                return_factor=True,
             )
-            A_new_fit = np.hstack((A_old_fit, H_new_fit))
-            self._chol_L = self._fit_cholesky(A_new_fit)
         else:
             A_new_fit = np.hstack((A_old_fit, H_new_fit))
             self.W = self._ridge_solve(A_new_fit, Y_fit)

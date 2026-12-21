@@ -1,4 +1,4 @@
-"""Training and inference entry points for BLS / ARBN."""
+"""Training and inference entry points for BLS."""
 
 from .trainer import (
     load_dataset,

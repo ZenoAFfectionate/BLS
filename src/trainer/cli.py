@@ -1,6 +1,8 @@
-"""Command-line entry point for BLS / ARBN training and evaluation."""
+"""Command-line entry point for BLS training and evaluation."""
 
 import argparse
+
+from src.model import available_models
 
 from .trainer import run
 
@@ -38,7 +40,7 @@ def hidden_dims_arg(value):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="BLS / ARBN Training Script")
+    parser = argparse.ArgumentParser(description="BLS Training Script")
 
     # Dataset
     parser.add_argument(
@@ -51,25 +53,45 @@ def build_parser():
                         help="Long-tail imbalance factor (e.g. 100)")
 
     # Model selection
+    model_names = list(available_models())
     parser.add_argument("--model", type=str, default="bls",
-                        choices=["bls", "trbls", "arbn", "attnbls", "ffn", "elm"],
-                        help="Model type: bls, trbls, arbn, attnbls, ffn or elm")
+                        choices=model_names,
+                        help="Model type: " + ", ".join(model_names))
 
     # Network structure
     parser.add_argument("--feature_times", type=int, default=10)
     parser.add_argument("--enhance_times", type=int, default=10)
     parser.add_argument("--feature_size", type=auto_or_int, default=1024)
+    parser.add_argument("--enhance_size", type=int, default=None,
+                        help="Enhancement node count (None = same as feature_size)")
     parser.add_argument("--enhance_func", type=str, default="gelu")
     parser.add_argument("--mapping_func", type=str, default="gelu")
 
     # Regularization
     parser.add_argument("--reg", type=float, default=10.0)
 
-    # Feature pipeline options shared by BLS / TRBLS / AttnBLS
+    # Feature pipeline options shared by the BLS model family
     parser.add_argument(
         "--input_preprocess", type=str, default="none",
         choices=["none", "center", "center_l2"],
         help="Input preprocessing for random nodes: none, center, center_l2",
+    )
+    parser.add_argument(
+        "--input_representation", type=str, default="none",
+        choices=["none", "fisher_residual_pca"],
+        help="Input representation: plain input or Fisher residual PCA",
+    )
+    parser.add_argument(
+        "--fisher_reg", type=float, default=0.01,
+        help="Within-class covariance ridge for Fisher residual PCA",
+    )
+    parser.add_argument(
+        "--residual_components", type=int, default=64,
+        help="Residual PCA components for Fisher residual PCA",
+    )
+    parser.add_argument(
+        "--residual_energy_ratio", type=float, default=0.1,
+        help="Residual fraction of energy for Fisher residual PCA",
     )
     parser.add_argument(
         "--supervised_features", type=int, default=0,
@@ -136,15 +158,14 @@ def build_parser():
     parser.add_argument("--transductive_sinkhorn_steps", type=int, default=100,
                         help="Sinkhorn iterations (0 disables class balancing)")
 
-    # ARBN-specific
+    # ELM-specific class-frequency weighting.
     parser.add_argument("--class_weight_beta", type=float, default=0.5,
-                        help="Beta for class weight computation in ARBN")
-    parser.add_argument("--no_adaptive_reg", action="store_true",
-                        help="Disable adaptive regularization in ARBN")
+                        help="Beta for class weight computation in ELM")
 
     # AttnBLS-specific
     parser.add_argument("--attention_stages", type=str, default="both",
-                        help="Where to apply attention: both, mapping, enhancement or none")
+                        help="Attention stages for AttnBLS/AttnMapBLS: both, "
+                             "mapping, enhancement or none")
     parser.add_argument("--attention_query", type=str, default="fisher",
                         choices=["fisher", "variance", "random"],
                         help="Attention prior type")
@@ -153,7 +174,37 @@ def build_parser():
     parser.add_argument("--attention_prior", type=float, default=0.2,
                         help="Strength of the static attention prior")
     parser.add_argument("--attention_temperature", type=float, default=2.0,
-                        help="Softmax temperature of the attention gate")
+                        help="Softmax temperature of the AttnBLS attention gate")
+
+    # AttnMapBLS-specific (nonlinear attention-map features)
+    parser.add_argument("--attention_anchor_mode", type=str, default="both",
+                        choices=["prototype", "kmeans", "both"],
+                        help="Anchor source for AttnMapBLS attention maps")
+    parser.add_argument("--attention_n_anchors", type=int, default=32,
+                        help="Number of AttnMapBLS anchors")
+    parser.add_argument("--attention_rank", type=int, default=64,
+                        help="Projection rank of AttnMapBLS attention maps")
+    parser.add_argument("--attention_value_dim", type=int, default=64,
+                        help="Value-embedding width of AttnMapBLS attention maps")
+    parser.add_argument("--attention_map_temperature", type=float, default=1.0,
+                        help="Softmax temperature of AttnMapBLS attention maps")
+    parser.add_argument("--attention_whiten", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="Standardize AttnMapBLS attention input coordinates")
+    parser.add_argument("--attention_kmeans_iters", type=int, default=15,
+                        help="k-means iterations for AttnMapBLS kmeans anchors")
+    parser.add_argument("--attention_projection", type=str, default="pca",
+                        choices=["pca", "fisher"],
+                        help="AttnMapBLS attention projection mode")
+    parser.add_argument("--attention_fisher_reg", type=float, default=0.1,
+                        help="Fisher regularization for AttnMapBLS fisher projection")
+    parser.add_argument("--attention_input_calibration", type=str, default="none",
+                        choices=["none", "fisher"],
+                        help="AttnMapBLS input calibration: none or fisher")
+    parser.add_argument("--attention_input_scale", type=float, default=0.5,
+                        help="AttnMapBLS Fisher input calibration scale")
+    parser.add_argument("--attention_input_reg", type=float, default=0.01,
+                        help="AttnMapBLS Fisher input calibration ridge")
 
     # FFN-specific (iteratively trained baseline)
     parser.add_argument("--ffn_hidden_dims", type=hidden_dims_arg,

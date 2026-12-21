@@ -3,13 +3,9 @@
 import numpy as np
 
 from src.model import (
-    ARBN,
-    AttnBLS,
-    BLS,
-    ELM,
-    FFN,
-    TRBLS,
+    build_configured_model,
     get_model_class,
+    options_from_args,
 )
 from src.dataset.data_loader import get_dataset, extract_data, count_classes
 from src.utils import (
@@ -51,103 +47,12 @@ def build_model(args, n_classes, cls_num_list):
             ModelClass, f"{args.dataset}_{args.model}_best.pkl"
         )
 
-    if args.model == "ffn":
-        return FFN(
-            hidden_dims=args.ffn_hidden_dims,
-            n_classes=n_classes,
-            activation=args.ffn_activation,
-            learning_rate=args.ffn_learning_rate,
-            epochs=args.ffn_epochs,
-            batch_size=args.ffn_batch_size,
-            weight_decay=args.ffn_weight_decay,
-            dropout=args.ffn_dropout,
-            random_state=args.seed,
-        )
-    if args.model == "elm":
-        return ELM(
-            n_hidden=args.elm_hidden,
-            n_classes=n_classes,
-            activation=args.elm_activation,
-            reg=args.reg,
-            random_state=args.seed,
-            orthogonalize=args.elm_orthogonalize,
-            cls_num_list=cls_num_list,
-            class_weight_beta=args.class_weight_beta,
-        )
-
-    common_kwargs = dict(
-        feature_times=args.feature_times,
-        enhance_times=args.enhance_times,
-        feature_size=args.feature_size,
+    return build_configured_model(
+        args.model,
         n_classes=n_classes,
-        mapping_function=args.mapping_func,
-        enhance_function=args.enhance_func,
-        reg=args.reg,
-        use_sparse=args.sparse,
-    )
-    feature_kwargs = dict(
-        input_preprocess=getattr(args, "input_preprocess", "none"),
-        supervised_features=getattr(args, "supervised_features", 0),
-        supervised_epochs=getattr(args, "supervised_epochs", 45),
-        supervised_batch_size=getattr(args, "supervised_batch_size", 512),
-        supervised_learning_rate=getattr(
-            args, "supervised_learning_rate", 1e-3
-        ),
-        supervised_weight_decay=getattr(args, "supervised_weight_decay", 1e-5),
-        supervised_preprocess=getattr(
-            args, "supervised_preprocess", "center_l2"
-        ),
-    )
-    node_kwargs = dict(
-        node_mode=getattr(args, "node_mode", "fix"),
-        learnable_nodes=getattr(args, "learnable_nodes", False),
-        node_learning_epochs=getattr(args, "node_learning_epochs", 10),
-        node_learning_batch_size=getattr(
-            args, "node_learning_batch_size", 256
-        ),
-        node_learning_learning_rate=getattr(
-            args, "node_learning_learning_rate", 1e-3
-        ),
-        node_learning_weight_decay=getattr(
-            args, "node_learning_weight_decay", 1e-5
-        ),
-    )
-    if args.model == "arbn":
-        return ARBN(
-            **common_kwargs,
-            cls_num_list=cls_num_list,
-            adaptive_reg=not args.no_adaptive_reg,
-            class_weight_beta=args.class_weight_beta,
-        )
-    if args.model == "trbls":
-        return TRBLS(
-            **common_kwargs,
-            **feature_kwargs,
-            **node_kwargs,
-            random_state=args.seed,
-            transductive_rounds=args.transductive_rounds,
-            transductive_neighbors=args.transductive_neighbors,
-            transductive_bandwidth=args.transductive_bandwidth,
-            transductive_temperature=args.transductive_temperature,
-            transductive_damping=args.transductive_damping,
-            transductive_sinkhorn_steps=args.transductive_sinkhorn_steps,
-        )
-    if args.model == "attnbls":
-        return AttnBLS(
-            **common_kwargs,
-            **feature_kwargs,
-            **node_kwargs,
-            random_state=args.seed,
-            attention_stages=args.attention_stages,
-            attention_query=args.attention_query,
-            attention_scale=args.attention_scale,
-            attention_prior=args.attention_prior,
-            attention_temperature=args.attention_temperature,
-        )
-    return BLS(
-        **common_kwargs,
-        **feature_kwargs,
-        **node_kwargs,
+        seed=args.seed,
+        cls_num_list=cls_num_list,
+        options=options_from_args(args, args.model),
     )
 
 

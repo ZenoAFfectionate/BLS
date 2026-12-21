@@ -1,0 +1,203 @@
+{
+  "feature_cache": "result/feature_cache/cifar10_clip_cf170b1b89b3.npz",
+  "seed": 0,
+  "static_gate_absorbability": {
+    "accuracy_plain": 94.28,
+    "accuracy_static_gated": 94.28,
+    "prediction_diff_pct": 0.0
+  },
+  "benchmarks": {
+    "small": [
+      {
+        "name": "BLS [small]",
+        "accuracy": 94.28,
+        "fit_time_s": 2.2519099100027233,
+        "predict_time_s": 0.33505739498650655,
+        "feature_dim": 1024
+      },
+      {
+        "name": "AttnBLS [small]",
+        "accuracy": 94.04,
+        "fit_time_s": 3.982748994952999,
+        "predict_time_s": 0.5967961290152743,
+        "feature_dim": 1024
+      },
+      {
+        "name": "AttnMapBLS pca/prototype [small]",
+        "accuracy": 94.24,
+        "fit_time_s": 4.4440294679952785,
+        "predict_time_s": 0.33618655800819397,
+        "feature_dim": 1300
+      },
+      {
+        "name": "AttnMapBLS fisher/prototype [small]",
+        "accuracy": 94.55,
+        "fit_time_s": 4.46484558499651,
+        "predict_time_s": 0.34092112100915983,
+        "feature_dim": 1080,
+        "anchor_mode": "prototype"
+      },
+      {
+        "name": "AttnMapBLS fisher/kmeans [small]",
+        "accuracy": 94.5,
+        "fit_time_s": 5.320939367986284,
+        "predict_time_s": 0.38842376199318096,
+        "feature_dim": 1124,
+        "anchor_mode": "kmeans"
+      },
+      {
+        "name": "AttnMapBLS fisher/both [small]",
+        "accuracy": 94.55,
+        "fit_time_s": 5.142636755015701,
+        "predict_time_s": 0.3440583390183747,
+        "feature_dim": 1124,
+        "anchor_mode": "both"
+      },
+      {
+        "name": "AttnMapBLS fisher/proto mapping-only [small]",
+        "accuracy": 94.56,
+        "fit_time_s": 3.517310756025836,
+        "predict_time_s": 0.3251906929654069,
+        "feature_dim": 1052
+      },
+      {
+        "name": "AttnMapBLS fisher/proto enhancement-only [small]",
+        "accuracy": 94.39,
+        "fit_time_s": 3.4839940720121376,
+        "predict_time_s": 0.33096736297011375,
+        "feature_dim": 1052
+      },
+      {
+        "name": "AttnMapBLS fisher/proto tau=0.3 [small]",
+        "accuracy": 94.1,
+        "fit_time_s": 4.516913475992624,
+        "predict_time_s": 0.34152167598949745,
+        "feature_dim": 1080
+      },
+      {
+        "name": "AttnMapBLS fisher/proto value_dim=128 [small]",
+        "accuracy": 94.55,
+        "fit_time_s": 5.2133732389775105,
+        "predict_time_s": 0.4446245130384341,
+        "feature_dim": 1336
+      },
+      {
+        "name": "AttnMapBLS fisher-input only [small]",
+        "accuracy": 94.8,
+        "fit_time_s": 4.184905341011472,
+        "predict_time_s": 0.3832052010111511,
+        "feature_dim": 1024
+      },
+      {
+        "name": "AttnMapBLS pca/proto + fisher-input [small]",
+        "accuracy": 94.81,
+        "fit_time_s": 4.632081771967933,
+        "predict_time_s": 0.3400160050368868,
+        "feature_dim": 1162
+      },
+      {
+        "name": "AttnMapBLS fisher/proto + fisher-input [small]",
+        "accuracy": 94.78,
+        "fit_time_s": 4.636783985013608,
+        "predict_time_s": 0.39911316003417596,
+        "feature_dim": 1052
+      }
+    ],
+    "full": [
+      {
+        "name": "BLS [full]",
+        "accuracy": 94.81,
+        "fit_time_s": 3.95432661002269,
+        "predict_time_s": 0.2768680049921386,
+        "feature_dim": 2560
+      },
+      {
+        "name": "AttnBLS [full]",
+        "accuracy": 94.76,
+        "fit_time_s": 7.596429063996766,
+        "predict_time_s": 0.7527535100234672,
+        "feature_dim": 2560
+      },
+      {
+        "name": "AttnMapBLS pca/prototype [full]",
+        "accuracy": 94.69,
+        "fit_time_s": 8.394433933950495,
+        "predict_time_s": 0.3938261700095609,
+        "feature_dim": 2836
+      },
+      {
+        "name": "AttnMapBLS fisher/prototype [full]",
+        "accuracy": 94.93,
+        "fit_time_s": 8.591107144020498,
+        "predict_time_s": 0.28514393098885193,
+        "feature_dim": 2616,
+        "anchor_mode": "prototype"
+      },
+      {
+        "name": "AttnMapBLS fisher/kmeans [full]",
+        "accuracy": 94.83,
+        "fit_time_s": 9.311834143009037,
+        "predict_time_s": 0.2891112820361741,
+        "feature_dim": 2660,
+        "anchor_mode": "kmeans"
+      },
+      {
+        "name": "AttnMapBLS fisher/both [full]",
+        "accuracy": 94.8,
+        "fit_time_s": 9.706143329967745,
+        "predict_time_s": 0.3250392110203393,
+        "feature_dim": 2660,
+        "anchor_mode": "both"
+      },
+      {
+        "name": "AttnMapBLS fisher/proto mapping-only [full]",
+        "accuracy": 94.73,
+        "fit_time_s": 5.69448157097213,
+        "predict_time_s": 0.22921124298591167,
+        "feature_dim": 2588
+      },
+      {
+        "name": "AttnMapBLS fisher/proto enhancement-only [full]",
+        "accuracy": 94.86,
+        "fit_time_s": 7.471208090020809,
+        "predict_time_s": 0.2637782719684765,
+        "feature_dim": 2588
+      },
+      {
+        "name": "AttnMapBLS fisher/proto tau=0.3 [full]",
+        "accuracy": 94.39,
+        "fit_time_s": 8.407453168998472,
+        "predict_time_s": 0.28297886200016364,
+        "feature_dim": 2616
+      },
+      {
+        "name": "AttnMapBLS fisher/proto value_dim=128 [full]",
+        "accuracy": 94.93,
+        "fit_time_s": 8.857338853995316,
+        "predict_time_s": 0.29487371002323925,
+        "feature_dim": 2872
+      },
+      {
+        "name": "AttnMapBLS fisher-input only [full]",
+        "accuracy": 94.97,
+        "fit_time_s": 5.495245924976189,
+        "predict_time_s": 0.2370081459521316,
+        "feature_dim": 2560
+      },
+      {
+        "name": "AttnMapBLS pca/proto + fisher-input [full]",
+        "accuracy": 94.98,
+        "fit_time_s": 6.3596947590122,
+        "predict_time_s": 0.2741006340365857,
+        "feature_dim": 2698
+      },
+      {
+        "name": "AttnMapBLS fisher/proto + fisher-input [full]",
+        "accuracy": 94.93,
+        "fit_time_s": 6.329392576008104,
+        "predict_time_s": 0.2693337770178914,
+        "feature_dim": 2588
+      }
+    ]
+  }
+}

@@ -96,9 +96,9 @@ def fit_primal_cholesky(A, reg, dtype=np.float64):
     if A64.ndim != 2:
         raise ValueError("A must be a 2-D array, got shape %s." % (A64.shape,))
     n_samples, n_features = A64.shape
+    lam = _check_regularization(reg)
     if n_samples < n_features:
         return None
-    lam = _check_regularization(reg)
     if n_features == 0:
         return np.zeros((0, 0), dtype=np.float64)
     M = A64.T @ A64
@@ -112,9 +112,11 @@ def fit_primal_cholesky(A, reg, dtype=np.float64):
 def solve_ridge(A, B, reg, dtype=DEFAULT_DTYPE, return_factor=False):
     """Solve ``(A^T A + reg I) W = A^T B`` with primal/dual Cholesky.
 
-    Uses the dual (Gram) form when ``n_samples < n_features`` and falls back
-    to SVD if Cholesky factorization fails. When ``return_factor`` is True,
-    returns ``(W, primal_cholesky_factor)`` where the factor is ``None`` for
+    ``B`` may be 1-D (single target) or 2-D (multiple targets); the returned
+    ``W`` follows that shape. Uses the dual (Gram) form when
+    ``n_samples < n_features`` and falls back to SVD if Cholesky
+    factorization fails. When ``return_factor`` is True, returns
+    ``(W, primal_cholesky_factor)`` where the factor is ``None`` for
     dual/fallback solutions. This allows callers to cache the factorization
     without computing ``A^T A`` twice.
     """
@@ -127,12 +129,11 @@ def solve_ridge(A, B, reg, dtype=DEFAULT_DTYPE, return_factor=False):
 
     if n_features == 0 or n_samples == 0:
         result = np.zeros((n_features, B64.shape[1]), dtype=dtype)
-        factor = (
-            np.zeros((0, 0), dtype=np.float64)
-            if (return_factor and n_features == 0 and n_samples >= n_features)
-            else None
-        )
-        return (_restore_rhs_shape(result, was_1d), factor) if return_factor else _restore_rhs_shape(result, was_1d)
+        factor = None
+        if return_factor and n_features == 0 and n_samples >= n_features:
+            factor = np.zeros((0, 0), dtype=np.float64)
+        result = _restore_rhs_shape(result, was_1d)
+        return (result, factor) if return_factor else result
 
     if n_samples < n_features:  # dual form: A^T (A A^T + lam I)^-1 B
         M = A64 @ A64.T
@@ -237,8 +238,6 @@ def incremental_ridge_update(
     m_old = A64.shape[1]
     k_new = H64.shape[1]
 
-    if not return_factor and was_1d:
-        pass  # W_old/return handled below in 2-D form
     W_old64 = _as_float64(W_old)
     if W_old64.ndim == 1:
         W_old64 = W_old64[:, None]
@@ -248,19 +247,16 @@ def incremental_ridge_update(
             % (W_old64.shape, m_old, B64.shape[1])
         )
 
-    full_A = np.hstack((A64, H64)) if k_new else A64
     if k_new == 0:
         result, factor = solve_ridge(
             A64, B64, lam, dtype=dtype, return_factor=True
         )
-        if return_factor:
-            return _restore_rhs_shape(result, was_1d), factor
-        return _restore_rhs_shape(result, was_1d)
+        result = _restore_rhs_shape(result, was_1d)
+        return (result, factor) if return_factor else result
 
     use_chol = (
         chol_L is not None
-        and hasattr(chol_L, "shape")
-        and tuple(chol_L.shape) == (m_old, m_old)
+        and getattr(chol_L, "shape", None) == (m_old, m_old)
     )
     if use_chol:
         try:
@@ -290,6 +286,7 @@ def incremental_ridge_update(
                 "Incremental Schur update failed - falling back to full solve."
             )
 
+    full_A = np.hstack((A64, H64))
     result, factor = solve_ridge(
         full_A, B64, lam, dtype=dtype, return_factor=True
     )

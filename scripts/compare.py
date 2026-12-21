@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Compare BLS, TRBLS, AttnBLS, ARBN, FFN and ELM across datasets and backbones.
+"""Compare BLS, TRBLS, AttnBLS, AttnMapBLS, FFN and ELM across datasets and backbones.
 
 Examples
 --------
@@ -45,11 +45,16 @@ from src.dataset.data_loader import (
     get_dataset,
     get_dataset_spec,
 )
-from src.model import ARBN, AttnBLS, BLS, ELM, FFN, TRBLS
+from src.model import (
+    BLS_FAMILY,
+    MODEL_ORDER,
+    build_configured_model,
+    options_from_args,
+)
 from src.utils import evaluate_model
 
 
-MODEL_ORDER = ["bls", "trbls", "attnbls", "arbn", "ffn", "elm"]
+MODEL_ORDER = list(MODEL_ORDER)
 BASE_FIELDS = [
     "dataset",
     "backbone",
@@ -69,6 +74,10 @@ BASE_FIELDS = [
     "reg",
     "use_sparse",
     "input_preprocess",
+    "input_representation",
+    "fisher_reg",
+    "residual_components",
+    "residual_energy_ratio",
     "supervised_features",
     "supervised_epochs",
     "supervised_batch_size",
@@ -87,6 +96,18 @@ BASE_FIELDS = [
     "attention_scale",
     "attention_prior",
     "attention_temperature",
+    "attention_anchor_mode",
+    "attention_n_anchors",
+    "attention_rank",
+    "attention_value_dim",
+    "attention_map_temperature",
+    "attention_whiten",
+    "attention_kmeans_iters",
+    "attention_projection",
+    "attention_fisher_reg",
+    "attention_input_calibration",
+    "attention_input_scale",
+    "attention_input_reg",
     "transductive_rounds",
     "transductive_neighbors",
     "transductive_bandwidth",
@@ -225,7 +246,7 @@ def parse_json_object(text, name):
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
-            "Compare BLS, TRBLS, AttnBLS, ARBN, FFN and ELM across "
+            "Compare BLS, TRBLS, AttnBLS, AttnMapBLS, FFN and ELM across "
             "datasets and backbones."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -268,13 +289,22 @@ def build_parser():
     parser.add_argument("--reg", type=float, default=10.0)
     parser.add_argument("--sparse", action="store_true", default=False)
 
-    # Optional feature-pipeline extensions (BLS / TRBLS / AttnBLS).
+    # Optional feature-pipeline extensions (BLS model family).
     parser.add_argument(
         "--input_preprocess",
         type=str,
         default="none",
         choices=["none", "center", "center_l2"],
     )
+    parser.add_argument(
+        "--input_representation",
+        type=str,
+        default="none",
+        choices=["none", "fisher_residual_pca"],
+    )
+    parser.add_argument("--fisher_reg", type=float, default=0.01)
+    parser.add_argument("--residual_components", type=positive_int, default=64)
+    parser.add_argument("--residual_energy_ratio", type=float, default=0.1)
     parser.add_argument("--supervised_features", type=int, default=0)
     parser.add_argument("--supervised_epochs", type=positive_int, default=45)
     parser.add_argument(
@@ -330,6 +360,41 @@ def build_parser():
     parser.add_argument("--attention_prior", type=float, default=0.2)
     parser.add_argument("--attention_temperature", type=float, default=2.0)
 
+    # AttnMapBLS attention-map hyperparameters.
+    parser.add_argument(
+        "--attention_anchor_mode",
+        type=str,
+        default="both",
+        choices=["prototype", "kmeans", "both"],
+    )
+    parser.add_argument("--attention_n_anchors", type=positive_int, default=32)
+    parser.add_argument("--attention_rank", type=positive_int, default=64)
+    parser.add_argument(
+        "--attention_value_dim", type=positive_int, default=64
+    )
+    parser.add_argument("--attention_map_temperature", type=float, default=1.0)
+    parser.add_argument(
+        "--attention_whiten",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--attention_kmeans_iters", type=int, default=15)
+    parser.add_argument(
+        "--attention_projection",
+        type=str,
+        default="pca",
+        choices=["pca", "fisher"],
+    )
+    parser.add_argument("--attention_fisher_reg", type=float, default=0.1)
+    parser.add_argument(
+        "--attention_input_calibration",
+        type=str,
+        default="none",
+        choices=["none", "fisher"],
+    )
+    parser.add_argument("--attention_input_scale", type=float, default=0.5)
+    parser.add_argument("--attention_input_reg", type=float, default=0.01)
+
     # TRBLS transductive refinement hyperparameters.
     parser.add_argument("--transductive_rounds", type=int, default=1)
     parser.add_argument("--transductive_neighbors", type=int, default=20)
@@ -338,7 +403,7 @@ def build_parser():
     parser.add_argument("--transductive_damping", type=float, default=0.05)
     parser.add_argument("--transductive_sinkhorn_steps", type=int, default=100)
 
-    # ARBN / ELM class-frequency weighting.
+    # ELM class-frequency weighting.
     parser.add_argument("--class_weight_beta", type=float, default=0.5)
 
     # FFN baseline (iteratively trained).
@@ -699,91 +764,12 @@ def load_features(dataset_name, backbone_name, args, overrides, data_seed):
 def build_model_instance(
     model_name, n_classes, args, seed, cls_num_list=None
 ):
-    if model_name == "ffn":
-        return FFN(
-            hidden_dims=args.ffn_hidden_dims,
-            n_classes=int(n_classes),
-            activation=args.ffn_activation,
-            learning_rate=args.ffn_learning_rate,
-            epochs=args.ffn_epochs,
-            batch_size=args.ffn_batch_size,
-            weight_decay=args.ffn_weight_decay,
-            dropout=args.ffn_dropout,
-            random_state=int(seed),
-        )
-    if model_name == "elm":
-        return ELM(
-            n_hidden=args.elm_hidden,
-            n_classes=int(n_classes),
-            activation=args.elm_activation,
-            reg=args.reg,
-            random_state=int(seed),
-            orthogonalize=args.elm_orthogonalize,
-            cls_num_list=cls_num_list,
-            class_weight_beta=args.class_weight_beta,
-        )
-    common = dict(
-        feature_times=args.feature_times,
-        enhance_times=args.enhance_times,
+    return build_configured_model(
+        model_name,
         n_classes=int(n_classes),
-        mapping_function=args.mapping_func,
-        enhance_function=args.enhance_func,
-        feature_size=args.feature_size,
-        enhance_size=args.enhance_size,
-        reg=args.reg,
-        use_sparse=args.sparse,
-        random_state=int(seed),
-    )
-    feature_common = dict(
-        input_preprocess=args.input_preprocess,
-        supervised_features=args.supervised_features,
-        supervised_epochs=args.supervised_epochs,
-        supervised_batch_size=args.supervised_batch_size,
-        supervised_learning_rate=args.supervised_learning_rate,
-        supervised_weight_decay=args.supervised_weight_decay,
-        supervised_preprocess=args.supervised_preprocess,
-    )
-    node_common = dict(
-        node_mode=args.node_mode,
-        learnable_nodes=args.learnable_nodes,
-        node_learning_epochs=args.node_learning_epochs,
-        node_learning_batch_size=args.node_learning_batch_size,
-        node_learning_learning_rate=args.node_learning_learning_rate,
-        node_learning_weight_decay=args.node_learning_weight_decay,
-    )
-    if model_name == "bls":
-        return BLS(
-            **common,
-            **feature_common,
-            **node_common,
-        )
-    if model_name == "trbls":
-        return TRBLS(
-            **common,
-            **feature_common,
-            **node_common,
-            transductive_rounds=args.transductive_rounds,
-            transductive_neighbors=args.transductive_neighbors,
-            transductive_bandwidth=args.transductive_bandwidth,
-            transductive_temperature=args.transductive_temperature,
-            transductive_damping=args.transductive_damping,
-            transductive_sinkhorn_steps=args.transductive_sinkhorn_steps,
-        )
-    if model_name == "arbn":
-        return ARBN(
-            **common,
-            cls_num_list=cls_num_list,
-            class_weight_beta=args.class_weight_beta,
-        )
-    return AttnBLS(
-        **common,
-        **feature_common,
-        **node_common,
-        attention_stages=args.attention_stages,
-        attention_query=args.attention_query,
-        attention_scale=args.attention_scale,
-        attention_prior=args.attention_prior,
-        attention_temperature=args.attention_temperature,
+        seed=seed,
+        cls_num_list=cls_num_list,
+        options=options_from_args(args, model_name),
     )
 
 
@@ -825,46 +811,69 @@ def make_result_row(
         "reg": args.reg if model_name != "ffn" else "",
         "use_sparse": (
             bool(args.sparse)
-            if model_name in ("bls", "trbls", "attnbls", "arbn")
+            if model_name in BLS_FAMILY
             else ""
         ),
         "input_preprocess": (
             args.input_preprocess
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
+            else ""
+        ),
+        "input_representation": (
+            args.input_representation
+            if model_name in BLS_FAMILY
+            else ""
+        ),
+        "fisher_reg": (
+            args.fisher_reg
+            if model_name in BLS_FAMILY
+            and args.input_representation == "fisher_residual_pca"
+            else ""
+        ),
+        "residual_components": (
+            args.residual_components
+            if model_name in BLS_FAMILY
+            and args.input_representation == "fisher_residual_pca"
+            else ""
+        ),
+        "residual_energy_ratio": (
+            args.residual_energy_ratio
+            if model_name in BLS_FAMILY
+            and args.input_representation == "fisher_residual_pca"
             else ""
         ),
         "supervised_features": (
             args.supervised_features
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             else ""
         ),
         "supervised_epochs": (
             args.supervised_epochs
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and args.supervised_features > 0
             else ""
         ),
         "supervised_batch_size": (
             args.supervised_batch_size
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and args.supervised_features > 0
             else ""
         ),
         "supervised_learning_rate": (
             args.supervised_learning_rate
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and args.supervised_features > 0
             else ""
         ),
         "supervised_weight_decay": (
             args.supervised_weight_decay
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and args.supervised_features > 0
             else ""
         ),
         "supervised_preprocess": (
             args.supervised_preprocess
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and args.supervised_features > 0
             else ""
         ),
@@ -874,45 +883,47 @@ def make_result_row(
                 if args.node_mode == "learn" or args.learnable_nodes
                 else "fix"
             )
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             else ""
         ),
         "learnable_nodes": (
             (
                 args.node_mode == "learn" or args.learnable_nodes
             )
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             else ""
         ),
         "node_learning_epochs": (
             args.node_learning_epochs
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and (args.node_mode == "learn" or args.learnable_nodes)
             else ""
         ),
         "node_learning_batch_size": (
             args.node_learning_batch_size
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and (args.node_mode == "learn" or args.learnable_nodes)
             else ""
         ),
         "node_learning_learning_rate": (
             args.node_learning_learning_rate
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and (args.node_mode == "learn" or args.learnable_nodes)
             else ""
         ),
         "node_learning_weight_decay": (
             args.node_learning_weight_decay
-            if model_name in ("bls", "trbls", "attnbls")
+            if model_name in BLS_FAMILY
             and (args.node_mode == "learn" or args.learnable_nodes)
             else ""
         ),
         "class_weight_beta": (
-            args.class_weight_beta if model_name in ("arbn", "elm") else ""
+            args.class_weight_beta if model_name == "elm" else ""
         ),
         "attention_stages": (
-            args.attention_stages if model_name == "attnbls" else ""
+            args.attention_stages
+            if model_name in ("attnbls", "attnmapbls")
+            else ""
         ),
         "attention_query": (
             args.attention_query if model_name == "attnbls" else ""
@@ -925,6 +936,50 @@ def make_result_row(
         ),
         "attention_temperature": (
             args.attention_temperature if model_name == "attnbls" else ""
+        ),
+        "attention_anchor_mode": (
+            args.attention_anchor_mode if model_name == "attnmapbls" else ""
+        ),
+        "attention_n_anchors": (
+            args.attention_n_anchors if model_name == "attnmapbls" else ""
+        ),
+        "attention_rank": (
+            args.attention_rank if model_name == "attnmapbls" else ""
+        ),
+        "attention_value_dim": (
+            args.attention_value_dim if model_name == "attnmapbls" else ""
+        ),
+        "attention_map_temperature": (
+            args.attention_map_temperature
+            if model_name == "attnmapbls"
+            else ""
+        ),
+        "attention_whiten": (
+            bool(args.attention_whiten)
+            if model_name == "attnmapbls"
+            else ""
+        ),
+        "attention_kmeans_iters": (
+            args.attention_kmeans_iters
+            if model_name == "attnmapbls"
+            else ""
+        ),
+        "attention_projection": (
+            args.attention_projection if model_name == "attnmapbls" else ""
+        ),
+        "attention_fisher_reg": (
+            args.attention_fisher_reg if model_name == "attnmapbls" else ""
+        ),
+        "attention_input_calibration": (
+            args.attention_input_calibration
+            if model_name == "attnmapbls"
+            else ""
+        ),
+        "attention_input_scale": (
+            args.attention_input_scale if model_name == "attnmapbls" else ""
+        ),
+        "attention_input_reg": (
+            args.attention_input_reg if model_name == "attnmapbls" else ""
         ),
         "transductive_rounds": (
             args.transductive_rounds if model_name == "trbls" else ""
@@ -1238,7 +1293,7 @@ def _model_label(name):
         "bls": "BLS",
         "trbls": "TRBLS",
         "attnbls": "AttnBLS",
-        "arbn": "ARBN",
+        "attnmapbls": "AttnMapBLS",
         "ffn": "FFN",
         "elm": "ELM",
     }.get(name, str(name))
@@ -1333,47 +1388,55 @@ def _render_config_section(results, args):
         if args.ffn_hidden_dims
         else "linear"
     )
+    family = list(BLS_FAMILY)
     hyper_specs = [
+        ("feature_times", family, str(args.feature_times)),
+        ("enhance_times", family, str(args.enhance_times)),
+        ("feature_size", family, str(args.feature_size)),
+        ("enhance_size", family, enhance_size),
+        ("mapping_function", family, str(args.mapping_func)),
+        ("enhance_function", family, str(args.enhance_func)),
+        ("reg", family + ["elm"], str(args.reg)),
+        ("use_sparse", family, sparse_text),
         (
-            "feature_times",
-            ["bls", "trbls", "attnbls", "arbn"],
-            str(args.feature_times),
+            "input_preprocess",
+            family,
+            str(args.input_preprocess),
         ),
         (
-            "enhance_times",
-            ["bls", "trbls", "attnbls", "arbn"],
-            str(args.enhance_times),
+            "input_representation",
+            family,
+            str(args.input_representation),
         ),
         (
-            "feature_size",
-            ["bls", "trbls", "attnbls", "arbn"],
-            str(args.feature_size),
+            "fisher_reg",
+            family
+            if args.input_representation == "fisher_residual_pca"
+            else [],
+            str(args.fisher_reg),
         ),
         (
-            "enhance_size",
-            ["bls", "trbls", "attnbls", "arbn"],
-            enhance_size,
+            "residual_components",
+            family
+            if args.input_representation == "fisher_residual_pca"
+            else [],
+            str(args.residual_components),
         ),
         (
-            "mapping_function",
-            ["bls", "trbls", "attnbls", "arbn"],
-            str(args.mapping_func),
+            "residual_energy_ratio",
+            family
+            if args.input_representation == "fisher_residual_pca"
+            else [],
+            str(args.residual_energy_ratio),
         ),
-        (
-            "enhance_function",
-            ["bls", "trbls", "attnbls", "arbn"],
-            str(args.enhance_func),
-        ),
-        ("reg", ["bls", "trbls", "attnbls", "arbn", "elm"], str(args.reg)),
-        ("use_sparse", ["bls", "trbls", "attnbls", "arbn"], sparse_text),
         (
             "class_weight_beta",
-            ["arbn", "elm"],
+            ["elm"],
             str(args.class_weight_beta),
         ),
         (
             "attention_stages",
-            ["attnbls"],
+            ["attnbls", "attnmapbls"],
             str(args.attention_stages),
         ),
         (
@@ -1395,6 +1458,66 @@ def _render_config_section(results, args):
             "attention_temperature",
             ["attnbls"],
             str(args.attention_temperature),
+        ),
+        (
+            "attention_anchor_mode",
+            ["attnmapbls"],
+            str(args.attention_anchor_mode),
+        ),
+        (
+            "attention_n_anchors",
+            ["attnmapbls"],
+            str(args.attention_n_anchors),
+        ),
+        (
+            "attention_rank",
+            ["attnmapbls"],
+            str(args.attention_rank),
+        ),
+        (
+            "attention_value_dim",
+            ["attnmapbls"],
+            str(args.attention_value_dim),
+        ),
+        (
+            "attention_map_temperature",
+            ["attnmapbls"],
+            str(args.attention_map_temperature),
+        ),
+        (
+            "attention_whiten",
+            ["attnmapbls"],
+            _display_value(bool(args.attention_whiten)),
+        ),
+        (
+            "attention_kmeans_iters",
+            ["attnmapbls"],
+            str(args.attention_kmeans_iters),
+        ),
+        (
+            "attention_projection",
+            ["attnmapbls"],
+            str(args.attention_projection),
+        ),
+        (
+            "attention_fisher_reg",
+            ["attnmapbls"],
+            str(args.attention_fisher_reg),
+        ),
+        (
+            "attention_input_calibration",
+            ["attnmapbls"],
+            str(args.attention_input_calibration),
+        ),
+        (
+            "attention_input_scale",
+            ["attnmapbls"],
+            str(args.attention_input_scale),
+        ),
+        (
+            "attention_input_reg",
+            ["attnmapbls"],
+            str(args.attention_input_reg),
         ),
         ("transductive_rounds", ["trbls"], str(args.transductive_rounds)),
         (
@@ -1751,36 +1874,55 @@ def main(argv=None):
                         "  [fit] model=%s seed=%d" % (model_name, seed),
                         flush=True,
                     )
-                    model = build_model_instance(
-                        model_name,
-                        n_classes,
-                        args,
-                        seed,
-                        cls_num_list=cls_num_list,
-                    )
-                    start = time.perf_counter()
-                    model.fit(X_train, y_train)
-                    train_time = time.perf_counter() - start
+                    try:
+                        model = build_model_instance(
+                            model_name,
+                            n_classes,
+                            args,
+                            seed,
+                            cls_num_list=cls_num_list,
+                        )
+                        start = time.perf_counter()
+                        model.fit(X_train, y_train)
+                        train_time = time.perf_counter() - start
 
-                    start = time.perf_counter()
-                    metrics = evaluate_model(
-                        model, X_test, y_test, n_classes=n_classes
-                    )
-                    predict_time = time.perf_counter() - start
-                    row = make_result_row(
-                        dataset_name,
-                        backbone_name,
-                        model_name,
-                        seed,
-                        n_classes,
-                        X_train,
-                        X_test,
-                        model,
-                        args,
-                        metrics,
-                        train_time,
-                        predict_time,
-                    )
+                        start = time.perf_counter()
+                        metrics = evaluate_model(
+                            model, X_test, y_test, n_classes=n_classes
+                        )
+                        predict_time = time.perf_counter() - start
+                        row = make_result_row(
+                            dataset_name,
+                            backbone_name,
+                            model_name,
+                            seed,
+                            n_classes,
+                            X_train,
+                            X_test,
+                            model,
+                            args,
+                            metrics,
+                            train_time,
+                            predict_time,
+                        )
+                    except Exception as exc:
+                        message = (
+                            "dataset=%s backbone=%s model=%s seed=%d failed: "
+                            "%s: %s"
+                            % (
+                                dataset_name,
+                                backbone_name,
+                                model_name,
+                                seed,
+                                type(exc).__name__,
+                                exc,
+                            )
+                        )
+                        failures.append(message)
+                        print("  [ERROR] %s" % message, flush=True)
+                        if args.fail_fast:
+                            raise
+                        continue
                     results.append(row)
 
     if not results:

@@ -196,8 +196,9 @@ class NodeGenerator:
     whiten : bool
         Orthogonalize each random weight matrix (whitening) when possible.
     orthogonalize_output : bool
-        Orthogonalize each generated feature group using its training data.
-        This requires ``n_samples >= feature_size`` for every group.
+        Center and ZCA-whiten each generated feature group using its training
+        statistics (legacy option name kept for API compatibility). This
+        requires ``n_samples >= feature_size`` for every group.
 
     Attributes
     ----------
@@ -434,7 +435,8 @@ class NodeGenerator:
         transformed = transformed.astype(DEFAULT_DTYPE, copy=False)
         transform = transform.astype(DEFAULT_DTYPE, copy=False)
         if return_mean:
-            return transformed, transform, mean64.astype(DEFAULT_DTYPE, copy=False)
+            mean = mean64.astype(DEFAULT_DTYPE, copy=False)
+            return transformed, transform, mean
         return transformed, transform
 
     def clear(self):
@@ -506,8 +508,9 @@ class NodeGenerator:
         if self.whiten:
             if self.orthogonalize_output and W.shape[0] >= W.shape[1]:
                 warnings.warn(
-                    "whiten=True has no additional effect when "
-                    "orthogonalize_output=True already whitens the group output.",
+                    "whiten=True orthonormalizes weight columns while "
+                    "orthogonalize_output=True whitens the group outputs; "
+                    "both transforms are applied.",
                     UserWarning,
                     stacklevel=3,
                 )
@@ -600,6 +603,32 @@ class NodeGenerator:
         )
         self._append_group(W, b, transform, mean)
         return H.astype(DEFAULT_DTYPE, copy=False)
+
+    def refit_output_transforms(self, data):
+        """Recompute per-group output centering/whitening on ``data``.
+
+        Used after the projection weights of an already-fitted generator
+        have been modified (for example by node learning), so that
+        :meth:`transform` applies the calibration matching the new weights.
+        No-op when ``orthogonalize_output`` is False.
+        """
+        if not self.orthogonalize_output:
+            return self._output_transforms
+        data = _as_2d_array(data, "data")
+        self._check_input_dim(data.shape[1])
+        activation = get_activation(self.activation)
+        transforms = []
+        means = []
+        for W, b in zip(self._weights, self._biases):
+            H = activation(data @ W + b)
+            _, transform, mean = self.fit_orthogonal_output_transform(
+                H, return_mean=True
+            )
+            transforms.append(transform)
+            means.append(mean)
+        self._output_transforms = transforms
+        self._output_means = means
+        return self._output_transforms
 
     def transform(self, X):
         """Apply the fitted random feature maps to ``X``.
@@ -787,17 +816,19 @@ class NodeGenerator:
                         )
                     new_m.append(mu)
 
+        existing_groups = len(self._weights)
         self._weights.extend(new_W)
         self._biases.extend(new_b)
         if self.orthogonalize_output:
-            if len(getattr(self, "_output_means", [])) != len(self._weights) - len(new_m):
+            means_state = getattr(self, "_output_means", None)
+            if means_state is None or len(means_state) != existing_groups:
                 # Legacy generator loaded without stored means: align state
                 # with existing groups using zero offsets.
-                existing = len(self._weights) - len(new_W)
-                self._output_means = [
+                means_state = [
                     np.zeros(int(W.shape[1]), dtype=np.asarray(W).dtype)
-                    for W in self._weights[:existing]
+                    for W in self._weights[:existing_groups]
                 ]
+            self._output_means = means_state
             self._output_transforms.extend(new_t)
             self._output_means.extend(new_m)
         # The cached sparse projection no longer covers the new groups.

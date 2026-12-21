@@ -575,3 +575,177 @@ class TestBLSNodeLearning:
         assert model.mapping_generator.sparse_weights is not None
         assert model.predict(X).shape == (X.shape[0],)
         assert model.predict_proba(X).shape == (X.shape[0], 2)
+
+
+class TestBLSInputRepresentation:
+    def test_default_representation_is_plain_bls(self, multi_class_data):
+        X, y = multi_class_data
+        base = BLS(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0,
+        ).fit(X, y)
+        explicit = BLS(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0, input_representation="none",
+        ).fit(X, y)
+        np.testing.assert_allclose(
+            base.predict_proba(X), explicit.predict_proba(X), atol=1e-7
+        )
+        assert base._input_repr_state_ is None
+
+    def test_fisher_residual_fit_predict(self, multi_class_data):
+        X, y = multi_class_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0,
+            input_representation="fisher_residual_pca",
+            residual_components=3, residual_energy_ratio=0.1,
+        ).fit(X, y)
+        state = model._input_repr_state_
+        assert state["fisher_dim"] == 2
+        # d=4 with a 2-dim discriminative subspace leaves 2 residual dims.
+        assert state["residual_dim"] == 2
+        X_rep = model._apply_input_preprocess(X)
+        assert X_rep.shape == (X.shape[0], 4)
+        # Discriminative block has unit per-column std on the training set.
+        np.testing.assert_allclose(
+            X_rep[:, :2].std(axis=0), np.ones(2), atol=1e-4
+        )
+        proba = model.predict_proba(X)
+        assert proba.shape == (X.shape[0], 3)
+        np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-5)
+        preds = model.predict(X)
+        assert preds.shape == (X.shape[0],)
+        assert set(preds).issubset({0, 1, 2})
+
+    def test_fisher_residual_zero_residual(self, multi_class_data):
+        X, y = multi_class_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0,
+            input_representation="fisher_residual_pca",
+            residual_components=0,
+        ).fit(X, y)
+        assert model._input_repr_state_["residual_dim"] == 0
+        assert model._apply_input_preprocess(X).shape == (X.shape[0], 2)
+        assert model.predict(X).shape == (X.shape[0],)
+
+    def test_fisher_residual_incremental_and_refit(self, multi_class_data):
+        X, y = multi_class_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0,
+            input_representation="fisher_residual_pca",
+            residual_components=3,
+        ).fit(X, y)
+        dim_before = model.feature_dim_
+        proba_initial = model.predict_proba(X)
+        model.add_enhancement_nodes(X, y, num_nodes=4)
+        assert model.feature_dim_ == dim_before + 4
+        assert model.predict_proba(X).shape == (X.shape[0], 3)
+        model.fit(X, y)
+        assert model.feature_dim_ == dim_before
+        np.testing.assert_allclose(
+            model.predict_proba(X), proba_initial, atol=1e-6
+        )
+        model.reset()
+        assert model._input_repr_state_ is None
+
+    def test_fisher_residual_serialization(self, multi_class_data):
+        import os
+        import tempfile
+        from src.utils.serialization import load_model, store_model
+
+        X, y = multi_class_data
+        model = BLS(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0,
+            input_representation="fisher_residual_pca",
+            residual_components=3,
+        ).fit(X, y)
+        proba = model.predict_proba(X)
+        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as tmp:
+            path = tmp.name
+        try:
+            store_model(model, path)
+            loaded = load_model(BLS, path)
+            np.testing.assert_allclose(
+                loaded.predict_proba(X), proba, atol=1e-6
+            )
+            assert loaded._input_repr_state_["fisher_dim"] == 2
+        finally:
+            os.unlink(path)
+
+    def test_fisher_residual_validation_errors(self, multi_class_data):
+        X, y = multi_class_data
+        common = dict(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+        )
+        with pytest.raises(ValueError):
+            BLS(**common, input_representation="bogus").fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(
+                **common, input_representation="fisher_residual_pca",
+                fisher_reg=-1.0,
+            ).fit(X, y)
+        for bad_k in (-1, 1.5, True):
+            with pytest.raises(ValueError):
+                BLS(
+                    **common, input_representation="fisher_residual_pca",
+                    residual_components=bad_k,
+                ).fit(X, y)
+        for bad_f in (-0.1, 1.0, 1.5, float("nan")):
+            with pytest.raises(ValueError):
+                BLS(
+                    **common, input_representation="fisher_residual_pca",
+                    residual_energy_ratio=bad_f,
+                ).fit(X, y)
+        with pytest.raises(ValueError):
+            BLS(
+                **common, input_representation="fisher_residual_pca",
+            ).fit(X, np.zeros(X.shape[0], dtype=np.int64))
+
+    def test_fisher_residual_with_attnmapbls(self, multi_class_data):
+        from src.model.attnmapbls import AttnMapBLS
+
+        X, y = multi_class_data
+        model = AttnMapBLS(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0,
+            attention_stages="none",
+            input_representation="fisher_residual_pca",
+            residual_components=3,
+        ).fit(X, y)
+        assert model._input_repr_state_["fisher_dim"] == 2
+        assert model.predict_proba(X).shape == (X.shape[0], 3)
+
+    def test_fisher_residual_inherited_by_variants(self, multi_class_data):
+        from sklearn.base import clone
+
+        from src.model.attnbls import AttnBLS
+        from src.model.attnmapbls import AttnMapBLS
+        from src.model.trbls import TRBLS
+
+        X, y = multi_class_data
+        common = dict(
+            feature_times=2, enhance_times=2, n_classes=3, feature_size=8,
+            reg=0.1, random_state=0,
+            input_representation="fisher_residual_pca",
+            fisher_reg=0.01, residual_components=3,
+            residual_energy_ratio=0.1,
+        )
+        variants = [
+            (AttnBLS, dict(attention_stages="none")),
+            (AttnMapBLS, dict(attention_stages="none")),
+            (TRBLS, dict(transductive_rounds=0)),
+        ]
+        for cls, extra in variants:
+            model = cls(**common, **extra)
+            params = model.get_params()
+            assert params["input_representation"] == "fisher_residual_pca"
+            assert params["residual_components"] == 3
+            cloned = clone(model)
+            assert cloned.get_params()["fisher_reg"] == 0.01
+            cloned.fit(X, y)
+            assert cloned._input_repr_state_["fisher_dim"] == 2
+            assert cloned.predict_proba(X).shape == (X.shape[0], 3)
